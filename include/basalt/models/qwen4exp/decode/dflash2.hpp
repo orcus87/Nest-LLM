@@ -41,11 +41,35 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace basalt::core {
+
+enum class Dflash2QuantMode : int {
+    Off = 0,        // Pack default (Q8_0 projections + BF16 conv)
+    Nvfp4 = 1,      // 100% lossless on target: Q8_0 projections -> native NVFP4_PLANES (4.5 bpw, -122.5 MiB VRAM)
+    Nvfp3 = 2,      // 100% lossless on target: Q8_0 projections -> Blackwell NVFP3-DUAL (3.5 bpw, -153.1 MiB VRAM)
+    Nvfp3Conv = 3,  // 100% lossless on target: Q8_0 projections + BF16 conv_a/f -> NVFP3-DUAL (-168.7 MiB VRAM)
+};
+
+inline Dflash2QuantMode dflash2_quant_mode_from_env() noexcept {
+    static const Dflash2QuantMode cached = []() -> Dflash2QuantMode {
+        const char* env = std::getenv("BASALT_QWEN4_DFLASH2_QUANT");
+        if (!env || !*env) return Dflash2QuantMode::Off;
+        std::string s(env);
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+        }
+        if (s == "nvfp4" || s == "fp4") return Dflash2QuantMode::Nvfp4;
+        if (s == "nvfp3" || s == "q8" || s == "1") return Dflash2QuantMode::Nvfp3;
+        if (s == "nvfp3+conv" || s == "all" || s == "2") return Dflash2QuantMode::Nvfp3Conv;
+        return Dflash2QuantMode::Off;
+    }();
+    return cached;
+}
 
 
 inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n, const int32_t* tokens) {
@@ -246,20 +270,25 @@ public:
     int64_t rounds = 0;
 
 private:
-    /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
+    /// A projection as the window gemm reads it: BF16 rows, Q8 planes, NVFP4 planes (`scale`), or Blackwell NVFP3-DUAL.
     struct Mat {
         const uint8_t* w = nullptr;
         const float* scale = nullptr;
         kernels::wgemm::Format fmt = kernels::wgemm::Format::Bf16;
+        bool nvfp3 = false;
+        const uint8_t* nv3_base = nullptr;
+        const uint8_t* nv3_hi = nullptr;
+        const uint8_t* nv3_sc = nullptr;
+        float nv3_gscale = 1.0f;
     };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
-    // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
+    // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`; NVFP3-DUAL quantizes BF16 act into `act_q8`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-              const kernels::wgemm::Workspace& ws, cudaStream_t s,
+              const kernels::wgemm::Workspace& ws, void* act_q8, cudaStream_t s,
               kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
@@ -304,6 +333,7 @@ private:
         int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows
         int64_t at = 0;
         kernels::wgemm::Workspace ws;
+        void* act_q8 = nullptr;   // per-lane Q8_1 activation scratch for NVFP3-DUAL drafter projections
     };
     static constexpr int kStages = 4;
     Lane lane_[2];

@@ -127,6 +127,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
                         src/kernels/cuda/nvfp4_planes.cu
+                        src/kernels/cuda/nvfp3_dual.cu
                         src/kernels/cuda/mhc.cu
                         src/kernels/cuda/mhc_plain.cu
                         src/kernels/cuda/router.cu

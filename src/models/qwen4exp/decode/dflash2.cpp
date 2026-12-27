@@ -12,6 +12,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/nvfp3_dual.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
@@ -141,7 +142,24 @@ void Dflash2Drafter::note_prompt(const int32_t* ids, int64_t n) {
 }
 
 void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
-                          int T, const kernels::wgemm::Workspace& ws, cudaStream_t s, kernels::q8mma::Table table) const {
+                          int T, const kernels::wgemm::Workspace& ws, void* act_q8, cudaStream_t s,
+                          kernels::q8mma::Table table) const {
+    if (w[0]->nvfp3) {
+        kernels::nvfp3_dual_quantize_bf16_to_q8_1(static_cast<const uint16_t*>(act), act_q8, (int) K, T, s);
+        if (n == 1) {
+            kernels::nvfp3_dual_mmvq(w[0]->nv3_base, w[0]->nv3_hi, w[0]->nv3_sc, w[0]->nv3_gscale,
+                                     act_q8, y[0], (int) K, (int) rows[0], T, s);
+        } else {
+            kernels::Nvfp3MultiMat mm[16];
+            for (int i0 = 0; i0 < n; i0 += 16) {
+                const int m = std::min(16, n - i0);
+                for (int i = 0; i < m; ++i)
+                    mm[i] = {w[i0 + i]->nv3_base, w[i0 + i]->nv3_hi, w[i0 + i]->nv3_sc, w[i0 + i]->nv3_gscale, y[i0 + i], (int) rows[i0 + i]};
+                kernels::nvfp3_dual_mmvq_multi(mm, m, act_q8, (int) K, T, s);
+            }
+        }
+        return;
+    }
     if (w[0]->fmt == wg::Format::Q8 && kernels::q8mma::takes(table, K, T)) {
         for (int i0 = 0; i0 < n; i0 += kernels::q8mma::kMaxSegs) {   // each matrix's rows are its own in any group
             const int m = std::min(kernels::q8mma::kMaxSegs, n - i0);
@@ -181,7 +199,7 @@ void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s)
         y[i] = ln.kb + (size_t) (l - l0) * T * KV;
         y[i + 1] = ln.vb + (size_t) (l - l0) * T * KV;
     }
-    gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, s);
+    gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, ln.act_q8, s);
 }
 
 uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
@@ -268,7 +286,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
+        gemm(w, r, y, 1, K, ln.act, n, ln.ws, ln.act_q8, s, kernels::q8mma::Table::Fc);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -369,7 +387,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s, kernels::q8mma::Table::Fc);
+        gemm(w, r, y, 1, K, ln.act, T, ln.ws, ln.act_q8, s, kernels::q8mma::Table::Fc);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -428,13 +446,13 @@ void Dflash2Drafter::pre_attn(int l, cudaStream_t s) {
         const Mat* w[1] = {&D.conv_a};
         const int64_t r[1] = {4LL * groups};
         float* y[1] = {dyn_};
-        gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+        gemm(w, r, y, 1, N, act_, B, lane_[0].ws, lane_[0].act_q8, s);
     }
     kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_a, act_, B, N, c_.conv_group, s, &segs);
     const Mat* w[3] = {&D.q, &D.k, &D.v};
     const int64_t r[3] = {AQ, KV, KV};
     float* y[3] = {q_, kb_, vb_};
-    gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
+    gemm(w, r, y, 3, N, act_, B, lane_[0].ws, lane_[0].act_q8, s);
 }
 
 void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
@@ -449,7 +467,7 @@ void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
         const Mat* w[1] = {&D.o};
         const int64_t r[1] = {N};
         float* y[1] = {tmp_};
-        gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+        gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, lane_[0].act_q8, s, kernels::q8mma::Table::Projection);
     }
     kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, B, N, c_.conv_group, s, &segs);
     // the MLP, likewise
@@ -458,21 +476,21 @@ void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
         const Mat* w[1] = {&D.conv_f};
         const int64_t r[1] = {4LL * groups};
         float* y[1] = {dyn_};
-        gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+        gemm(w, r, y, 1, N, act_, B, lane_[0].ws, lane_[0].act_q8, s);
     }
     kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_f, act_, B, N, c_.conv_group, s, &segs);
     {
         const Mat* w[2] = {&D.gate, &D.up};
         const int64_t r[2] = {c_.ff, c_.ff};
         float* y[2] = {g_, u_};
-        gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+        gemm(w, r, y, 2, N, act_, B, lane_[0].ws, lane_[0].act_q8, s, kernels::q8mma::Table::SwiGLU);
     }
     kernels::swiglu_bf16(g_, u_, act_, B, c_.ff, c_.ff, s);
     {
         const Mat* w[1] = {&D.down};
         const int64_t r[1] = {N};
         float* y[1] = {tmp_};
-        gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+        gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, lane_[0].act_q8, s, kernels::q8mma::Table::Projection);
     }
     kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
 }
@@ -494,7 +512,7 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
         const Mat* w[1] = {&sel_h_};
         const int64_t r[1] = {c_.rank};
         float* y[1] = {selh_};
-        gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
+        gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, lane_[0].act_q8, s);
     }
     kernels::CandidateDraw draw;
     if (draw_in != nullptr && draw_in->temperature > 0.0f) {
@@ -684,14 +702,14 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             const Mat* w[1] = {&D.conv_a};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, lane_[0].act_q8, s);
         }
         kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_a, act_, RB, N, c_.conv_group, s, &segs);
         {
             const Mat* w[3] = {&D.q, &D.k, &D.v};
             const int64_t r[3] = {AQ, KV, KV};
             float* y[3] = {q_, kb_, vb_};
-            gemm(w, r, y, 3, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 3, N, act_, RB, lane_[0].ws, lane_[0].act_q8, s);
         }
         kernels::PrepSegs ps;   // the blocks' q/k preparation and ring writes in one launch
         ps.n = count;
@@ -728,7 +746,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, AQ, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, AQ, act_, RB, lane_[0].ws, lane_[0].act_q8, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, RB, N, c_.conv_group, s, &segs);
         wg::norm_pack(x_, D.post_norm, c_.eps, N, RB, act_, xn_, s);
@@ -736,21 +754,21 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             const Mat* w[1] = {&D.conv_f};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, lane_[0].act_q8, s);
         }
         kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_f, act_, RB, N, c_.conv_group, s, &segs);
         {
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+            gemm(w, r, y, 2, N, act_, RB, lane_[0].ws, lane_[0].act_q8, s, kernels::q8mma::Table::SwiGLU);
         }
         kernels::swiglu_bf16(g_, u_, act_, RB, c_.ff, c_.ff, s);
         {
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, c_.ff, act_, RB, lane_[0].ws, lane_[0].act_q8, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, RB, N, c_.conv_group, s, &segs);
     }
@@ -760,7 +778,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
         const Mat* w[1] = {&sel_h_};
         const int64_t r[1] = {c_.rank};
         float* y[1] = {selh_};
-        gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
+        gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, lane_[0].act_q8, s);
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
         kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_planes_, i8_scales_, vocab_map_.map(),

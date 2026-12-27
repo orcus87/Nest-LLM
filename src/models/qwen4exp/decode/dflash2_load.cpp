@@ -12,6 +12,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/nvfp3_dual.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
@@ -136,7 +137,38 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
     const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
-    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
+    uint64_t eff_section = section_bytes;
+    uint64_t act_q8_extra = 0;
+    const Dflash2QuantMode qmode = dflash2_quant_mode_from_env();
+    if (qmode != Dflash2QuantMode::Off) {
+        const int64_t NT = (int64_t) c.targets.size();
+        const int64_t KV = (int64_t) c.n_kv * c.head_dim;
+        const int64_t q8_elems = N * (N * NT) + (int64_t) c.layers *
+            (AQ * N + 2 * KV * N + N * AQ + 2 * (int64_t) c.ff * N + N * (int64_t) c.ff);
+        const uint64_t q8_b = (uint64_t) (q8_elems / 32) * 34;
+        uint64_t saved = 0;
+        if (qmode == Dflash2QuantMode::Nvfp4) {
+            const uint64_t fp4_b = (uint64_t) (q8_elems / 64) * 36;
+            if (q8_b > fp4_b) saved = q8_b - fp4_b;
+        } else {
+            auto nv3_b = [](int64_t r, int64_t k) { return (r % 16 == 0 && k % 128 == 0) ? kernels::nvfp3_dual_bytes(r, k) : (uint64_t) (r * k / 32) * 34; };
+            const uint64_t nv3_tot = nv3_b(N, N * NT) + (uint64_t) c.layers *
+                (nv3_b(AQ, N) + 2 * nv3_b(KV, N) + nv3_b(N, AQ) + 2 * nv3_b(c.ff, N) + nv3_b(N, c.ff));
+            if (q8_b > nv3_tot) saved = q8_b - nv3_tot;
+            if (qmode == Dflash2QuantMode::Nvfp3Conv && (4 * groups) % 16 == 0 && N % 128 == 0) {
+                const uint64_t conv_bf16 = (uint64_t) c.layers * 2 * (uint64_t) (4 * groups) * (uint64_t) N * 2;
+                const uint64_t conv_nv3 = (uint64_t) c.layers * 2 * kernels::nvfp3_dual_bytes(4 * groups, N);
+                if (conv_bf16 > conv_nv3) saved += (conv_bf16 - conv_nv3);
+            }
+            const int64_t l0_k = std::max({N * NT, N, AQ, (int64_t) c.ff});
+            const size_t l0_q8 = std::max(kernels::native_q8_1_bytes((int) (N * NT), w),
+                                          kernels::native_q8_1_bytes((int) l0_k, (int) rows));
+            const size_t l1_q8 = kernels::native_q8_1_bytes((int) (N * NT), prompt_taps().scratch_rows);
+            act_q8_extra = (uint64_t) (l0_q8 + l1_q8);
+        }
+        if (eff_section > saved) eff_section -= saved;
+    }
+    return eff_section + act_q8_extra + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
 bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes) {
@@ -261,21 +293,16 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             if (shortlist && off < c + table_bytes && c < off + bytes) return true;
         return false;
     };
-    {   // the section's bytes to the device, less the cut codebooks
-        w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
-        const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
-        const uint64_t to[3] = {cut[0], cut[1], section.bytes};
-        for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
-            const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
-            ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
+    const Dflash2QuantMode qmode = dflash2_quant_mode_from_env();
+    if (qmode == Dflash2QuantMode::Nvfp3 || qmode == Dflash2QuantMode::Nvfp3Conv) {
+        if (!kernels::nvfp3_dual_selftest(err)) {
+            err = "dflash2: NVFP3-DUAL selftest failed: " + err;
+            return false;
         }
-        if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
     }
-    // a device tensor's bytes; one inside a cut codebook is refused
-    auto at = [&](const std::string& name, uint64_t off, uint64_t bytes) -> uint8_t* {
-        if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return nullptr; }
-        return w_ + dev_off(off);
-    };
+    const int groups = (int) (N / c_.conv_group);
+    auto a256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+
     auto f32 = [&](const std::string& name, int64_t elems) -> float* {
         uint64_t off = 0;
         if (!find(name, elems, off)) return nullptr;
@@ -289,84 +316,278 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         }
         return d;
     };
-    // a projection as stored: BF16 rows, NVFP4 planes (its FP32 scale in the record), or Q8_0 blocks laid out as Q8 planes
-    // in place
-    void* q8_tmp = nullptr;
-    size_t q8_cap = 0;
-    auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
-        Mat m;
-        uint64_t off = 0;
-        std::string type;
-        if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
-        const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
-                               : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
-        uint8_t* w = at(name, off, bytes);
-        if (w == nullptr) return m;
-        m.w = w;
-        if (type == "BF16") return m;
-        if (type == "NVFP4_PLANES") {
-            const Json* sc = tens->get(name)->get("scale");
-            if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
-                err = "dflash2: NVFP4 tensor " + name + " lacks its scale or has a shape the engine does not run";
+
+    if (qmode == Dflash2QuantMode::Off) {
+        {   // the section's bytes to the device, less the cut codebooks
+            w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
+            const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
+            const uint64_t to[3] = {cut[0], cut[1], section.bytes};
+            for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
+                const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
+                ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
+        }
+        auto at = [&](const std::string& name, uint64_t off, uint64_t bytes) -> uint8_t* {
+            if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return nullptr; }
+            return w_ + dev_off(off);
+        };
+        void* q8_tmp = nullptr;
+        size_t q8_cap = 0;
+        auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
+            Mat m;
+            uint64_t off = 0;
+            std::string type;
+            if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
+            const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
+                                   : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
+            uint8_t* w = at(name, off, bytes);
+            if (w == nullptr) return m;
+            m.w = w;
+            if (type == "BF16") return m;
+            if (type == "NVFP4_PLANES") {
+                const Json* sc = tens->get(name)->get("scale");
+                if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
+                    err = "dflash2: NVFP4 tensor " + name + " lacks its scale or has a shape the engine does not run";
+                    return m;
+                }
+                const float v = (float) sc->num();
+                float* d = (float*) dev(sizeof(float), ok);
+                if (!ok || cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "dflash2: out of device memory";
+                    return m;
+                }
+                m.scale = d;
+                m.fmt = wg::Format::Nvfp4;
                 return m;
             }
-            const float v = (float) sc->num();
-            float* d = (float*) dev(sizeof(float), ok);
-            if (!ok || cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = "dflash2: out of device memory";
-                return m;
+            const size_t n = (size_t) (rows * K) / 32 * 34;
+            if (n > q8_cap) {
+                if (q8_tmp) cudaFree(q8_tmp);
+                q8_tmp = nullptr;
+                q8_cap = n;
+                if (cudaMalloc(&q8_tmp, n) != cudaSuccess) { err = "dflash2: out of device memory"; return m; }
             }
-            m.scale = d;
-            m.fmt = wg::Format::Nvfp4;
+            if (cudaMemcpy(q8_tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
+            wg::q8_planes(q8_tmp, rows, K, w, nullptr);
+            m.fmt = wg::Format::Q8;
             return m;
-        }
-        const size_t n = (size_t) (rows * K) / 32 * 34;
-        if (n > q8_cap) {
+        };
+        fc_ = mat("fc.weight", N, N * NT);
+        hidden_norm_ = f32("hidden_norm.weight", N);
+        norm_ = f32("norm.weight", N);
+        sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
+        if (!shortlist) {
+            pred_ = (const uint16_t*) (w_ + pred_off);
+            succ_ = (const uint16_t*) (w_ + succ_off);
+        } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
             if (q8_tmp) cudaFree(q8_tmp);
-            q8_tmp = nullptr;
-            q8_cap = n;
-            if (cudaMalloc(&q8_tmp, n) != cudaSuccess) { err = "dflash2: out of device memory"; return m; }
+            return false;
         }
-        if (cudaMemcpy(q8_tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
-        wg::q8_planes(q8_tmp, rows, K, w, nullptr);
-        m.fmt = wg::Format::Q8;
-        return m;
-    };
-    const int groups = (int) (N / c_.conv_group);
-    fc_ = mat("fc.weight", N, N * NT);
-    hidden_norm_ = f32("hidden_norm.weight", N);
-    norm_ = f32("norm.weight", N);
-    sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
-    if (!shortlist) {
-        pred_ = (const uint16_t*) (w_ + pred_off);
-        succ_ = (const uint16_t*) (w_ + succ_off);
-    } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
-        return false;
+        L_.resize((size_t) c_.layers);
+        for (int l = 0; l < c_.layers && err.empty(); ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            Layer& D = L_[(size_t) l];
+            D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
+            D.k = mat(p + "self_attn.k_proj.weight", KV, N);
+            D.v = mat(p + "self_attn.v_proj.weight", KV, N);
+            D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
+            D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
+            D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
+            D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
+            D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
+            D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
+            if (err.empty() && (D.k.fmt != D.q.fmt || D.v.fmt != D.q.fmt || D.up.fmt != D.gate.fmt))
+                err = "dflash2: layer " + std::to_string(l) + "'s projections of one product are stored in different types";
+            D.attn_norm = f32(p + "input_layernorm.weight", N);
+            D.post_norm = f32(p + "post_attention_layernorm.weight", N);
+            D.q_norm = f32(p + "self_attn.q_norm.weight", c_.head_dim);
+            D.k_norm = f32(p + "self_attn.k_norm.weight", c_.head_dim);
+            D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
+            D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
+        }
+        if (q8_tmp) cudaFree(q8_tmp);
+    } else {
+        // Compact quantized arena path (100% lossless on target: only DFlash2 drafter weights compressed in VRAM).
+        struct PlanMat {
+            std::string name;
+            int64_t rows = 0, K = 0;
+            uint64_t off = 0, src_bytes = 0, dst_bytes = 0, arena_off = 0;
+            std::string src_type;
+            int target_kind = 0;   // 0=keep raw, 1=nvfp4_from_q8, 2=nvfp3_from_q8, 3=nvfp3_from_bf16
+        };
+        std::vector<PlanMat> plan;
+        uint64_t arena_bytes = 0, orig_bytes = 0, max_stage = 0;
+        auto plan_add = [&](const std::string& name, int64_t rows, int64_t K, bool is_conv) -> int {
+            PlanMat pm;
+            pm.name = name;
+            pm.rows = rows;
+            pm.K = K;
+            if (!err.empty() || !find_as(name, rows * K, pm.off, pm.src_type)) return -1;
+            pm.src_bytes = pm.src_type == "BF16" ? (uint64_t) (rows * K) * 2
+                           : pm.src_type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
+            orig_bytes += pm.src_bytes;
+            if (pm.src_type == "Q8_0") {
+                if (qmode == Dflash2QuantMode::Nvfp4 && kernels::nvfp4p::fits(rows, K)) {
+                    pm.target_kind = 1;
+                    pm.dst_bytes = kernels::nvfp4p::bytes(rows, K);
+                } else if ((qmode == Dflash2QuantMode::Nvfp3 || qmode == Dflash2QuantMode::Nvfp3Conv) &&
+                           (rows % 16) == 0 && (K % 128) == 0) {
+                    pm.target_kind = 2;
+                    pm.dst_bytes = kernels::nvfp3_dual_bytes(rows, K);
+                } else {
+                    pm.target_kind = 0;
+                    pm.dst_bytes = pm.src_bytes;
+                }
+            } else if (pm.src_type == "BF16" && is_conv && qmode == Dflash2QuantMode::Nvfp3Conv &&
+                       (rows % 16) == 0 && (K % 128) == 0) {
+                pm.target_kind = 3;
+                pm.dst_bytes = kernels::nvfp3_dual_bytes(rows, K);
+            } else {
+                pm.target_kind = 0;
+                pm.dst_bytes = pm.src_bytes;
+            }
+            pm.arena_off = arena_bytes;
+            arena_bytes += a256(pm.dst_bytes);
+            if (pm.target_kind != 0 || pm.src_type == "Q8_0") max_stage = std::max(max_stage, pm.src_bytes);
+            plan.push_back(pm);
+            return (int) plan.size() - 1;
+        };
+
+        const int id_fc = plan_add("fc.weight", N, N * NT, false);
+        const int id_sel = plan_add("candidate_selector.hidden_projection.weight", c_.rank, N, false);
+        struct LayerIds { int q, k, v, o, gate, up, down, ca, cf; };
+        std::vector<LayerIds> lids((size_t) c_.layers);
+        for (int l = 0; l < c_.layers && err.empty(); ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            lids[(size_t) l] = {
+                plan_add(p + "self_attn.q_proj.weight", AQ, N, false),
+                plan_add(p + "self_attn.k_proj.weight", KV, N, false),
+                plan_add(p + "self_attn.v_proj.weight", KV, N, false),
+                plan_add(p + "self_attn.o_proj.weight", N, AQ, false),
+                plan_add(p + "mlp.gate_proj.weight", c_.ff, N, false),
+                plan_add(p + "mlp.up_proj.weight", c_.ff, N, false),
+                plan_add(p + "mlp.down_proj.weight", N, c_.ff, false),
+                plan_add(p + "attention_conv.kernel_projection.weight", 4LL * groups, N, true),
+                plan_add(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N, true),
+            };
+        }
+        uint64_t pred_arena_off = 0, succ_arena_off = 0;
+        if (!shortlist) {
+            pred_arena_off = arena_bytes; arena_bytes += a256(table_bytes);
+            succ_arena_off = arena_bytes; arena_bytes += a256(table_bytes);
+        }
+        if (!err.empty()) return false;
+
+        w_ = (uint8_t*) dev((size_t) arena_bytes, ok);
+        if (!ok) { err = "dflash2: out of device memory for compact quantized drafter arena"; return false; }
+        uint8_t* d_stage = nullptr;
+        if (max_stage > 0 && cudaMalloc(&d_stage, (size_t) max_stage) != cudaSuccess) {
+            err = "dflash2: out of device memory for drafter quantization staging buffer";
+            return false;
+        }
+        int n_quant = 0;
+        auto load_pm = [&](int idx) -> Mat {
+            Mat m;
+            if (!err.empty() || idx < 0) return m;
+            const PlanMat& pm = plan[(size_t) idx];
+            uint8_t* dst = w_ + pm.arena_off;
+            m.w = dst;
+            if (pm.target_kind == 1) {
+                float* d_sc = (float*) dev(sizeof(float), ok);
+                if (!ok || cudaMemcpy(d_stage, host.data() + pm.off, (size_t) pm.src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "dflash2: nvfp4 staging failed for " + pm.name; return m;
+                }
+                kernels::nvfp4p::from_q8(d_stage, pm.rows, pm.K, dst, d_sc, nullptr);
+                m.scale = d_sc;
+                m.fmt = wg::Format::Nvfp4;
+                ++n_quant;
+                return m;
+            }
+            if (pm.target_kind == 2 || pm.target_kind == 3) {
+                if (cudaMemcpy(d_stage, host.data() + pm.off, (size_t) pm.src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "dflash2: nvfp3 staging failed for " + pm.name; return m;
+                }
+                float gscale = 1.0f;
+                const bool qok = (pm.target_kind == 2)
+                    ? kernels::nvfp3_dual_from_q8_0(d_stage, pm.rows, pm.K, dst, &gscale, nullptr)
+                    : kernels::nvfp3_dual_from_bf16(reinterpret_cast<const uint16_t*>(d_stage), pm.rows, pm.K, dst, &gscale, nullptr);
+                if (!qok) { err = "dflash2: nvfp3_dual quantization failed for " + pm.name; return m; }
+                const kernels::Nvfp3Planes pl = kernels::nvfp3_dual_split(dst, pm.rows, pm.K);
+                m.nvfp3 = true;
+                m.nv3_base = pl.base;
+                m.nv3_hi = pl.hi;
+                m.nv3_sc = pl.sc;
+                m.nv3_gscale = gscale;
+                m.fmt = wg::Format::Q8;
+                ++n_quant;
+                return m;
+            }
+            if (pm.src_type == "Q8_0") {
+                if (cudaMemcpy(d_stage, host.data() + pm.off, (size_t) pm.src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "dflash2: q8 load failed for " + pm.name; return m;
+                }
+                wg::q8_planes(d_stage, pm.rows, pm.K, dst, nullptr);
+                m.fmt = wg::Format::Q8;
+                return m;
+            }
+            if (cudaMemcpy(dst, host.data() + pm.off, (size_t) pm.src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: memcpy failed for " + pm.name; return m;
+            }
+            if (pm.src_type == "NVFP4_PLANES") {
+                const Json* sc = tens->get(pm.name)->get("scale");
+                if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(pm.rows, pm.K)) {
+                    err = "dflash2: NVFP4 tensor " + pm.name + " lacks its scale or unsupported shape"; return m;
+                }
+                const float v = (float) sc->num();
+                float* d = (float*) dev(sizeof(float), ok);
+                if (!ok || cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "dflash2: out of device memory"; return m;
+                }
+                m.scale = d;
+                m.fmt = wg::Format::Nvfp4;
+            }
+            return m;
+        };
+
+        fc_ = load_pm(id_fc);
+        sel_h_ = load_pm(id_sel);
+        hidden_norm_ = f32("hidden_norm.weight", N);
+        norm_ = f32("norm.weight", N);
+        if (!shortlist) {
+            ok = ok && cudaMemcpy(w_ + pred_arena_off, pred_data, (size_t) table_bytes, cudaMemcpyHostToDevice) == cudaSuccess
+                    && cudaMemcpy(w_ + succ_arena_off, succ_data, (size_t) table_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+            pred_ = (const uint16_t*) (w_ + pred_arena_off);
+            succ_ = (const uint16_t*) (w_ + succ_arena_off);
+        } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
+            if (d_stage) cudaFree(d_stage);
+            return false;
+        }
+        L_.resize((size_t) c_.layers);
+        for (int l = 0; l < c_.layers && err.empty(); ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            Layer& D = L_[(size_t) l];
+            const LayerIds& id = lids[(size_t) l];
+            D.q = load_pm(id.q); D.k = load_pm(id.k); D.v = load_pm(id.v); D.o = load_pm(id.o);
+            D.gate = load_pm(id.gate); D.up = load_pm(id.up); D.down = load_pm(id.down);
+            D.conv_a = load_pm(id.ca); D.conv_f = load_pm(id.cf);
+            if (err.empty() && (D.k.fmt != D.q.fmt || D.v.fmt != D.q.fmt || D.up.fmt != D.gate.fmt ||
+                                D.k.nvfp3 != D.q.nvfp3 || D.v.nvfp3 != D.q.nvfp3 || D.up.nvfp3 != D.gate.nvfp3))
+                err = "dflash2: layer " + std::to_string(l) + "'s projections of one product have mismatched formats";
+            D.attn_norm = f32(p + "input_layernorm.weight", N);
+            D.post_norm = f32(p + "post_attention_layernorm.weight", N);
+            D.q_norm = f32(p + "self_attn.q_norm.weight", c_.head_dim);
+            D.k_norm = f32(p + "self_attn.k_norm.weight", c_.head_dim);
+            D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
+            D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
+        }
+        if (d_stage) cudaFree(d_stage);
+        const char* mname = qmode == Dflash2QuantMode::Nvfp4 ? "nvfp4"
+                            : qmode == Dflash2QuantMode::Nvfp3 ? "nvfp3" : "nvfp3+conv";
+        basalt::log::info("basalt dflash2", "lossless drafter quant (%s): %d matrices compressed, weights %.1f MiB (from %.1f MiB, saved %.1f MiB VRAM for extra GPU experts!)",
+                          mname, n_quant, (double) arena_bytes / 1048576.0, (double) orig_bytes / 1048576.0,
+                          (double) (orig_bytes > arena_bytes ? orig_bytes - arena_bytes : 0) / 1048576.0);
     }
-    L_.resize((size_t) c_.layers);
-    for (int l = 0; l < c_.layers && err.empty(); ++l) {
-        const std::string p = "layers." + std::to_string(l) + ".";
-        Layer& D = L_[(size_t) l];
-        D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
-        D.k = mat(p + "self_attn.k_proj.weight", KV, N);
-        D.v = mat(p + "self_attn.v_proj.weight", KV, N);
-        D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
-        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
-        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
-        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
-        D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
-        D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
-        // a call's matrices share one format (q, k and v; gate and up; the commit's k and v)
-        if (err.empty() && (D.k.fmt != D.q.fmt || D.v.fmt != D.q.fmt || D.up.fmt != D.gate.fmt))
-            err = "dflash2: layer " + std::to_string(l) + "'s projections of one product are stored in different types";
-        D.attn_norm = f32(p + "input_layernorm.weight", N);
-        D.post_norm = f32(p + "post_attention_layernorm.weight", N);
-        D.q_norm = f32(p + "self_attn.q_norm.weight", c_.head_dim);
-        D.k_norm = f32(p + "self_attn.k_norm.weight", c_.head_dim);
-        D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
-        D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
-    }
-    if (q8_tmp) cudaFree(q8_tmp);
     if (!err.empty()) return false;
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     host.clear();
@@ -522,6 +743,14 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.ws.partial_floats = need_p;
         ln.ws.tickets_n = need_t;
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
+        if (qmode == Dflash2QuantMode::Nvfp3 || qmode == Dflash2QuantMode::Nvfp3Conv) {
+            const int64_t max_k_draft = std::max({N, AQ, (int64_t) c_.ff});
+            const size_t q8_bytes = (k == 0)
+                ? std::max(kernels::native_q8_1_bytes((int) (N * NT), ln.scratch_rows),
+                           kernels::native_q8_1_bytes((int) max_k_draft, RB))
+                : kernels::native_q8_1_bytes((int) (N * NT), ln.scratch_rows);
+            ln.act_q8 = dev(q8_bytes, ok);
+        }
     }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     for (int k = 0; k < 2; ++k) {
