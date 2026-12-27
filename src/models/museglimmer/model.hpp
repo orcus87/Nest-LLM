@@ -31,9 +31,19 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
 constexpr int kCheckpointGrid = 2048;
+/// Runtime prompt chunk rows (BASALT_MUSEGLIMMER_PROMPT_CHUNK=2048|4096, default 4096):
+/// 2048 frees ~474 MiB of PromptPath + SWA ring VRAM on 16 GB GPUs with zero quality loss.
+inline int prompt_chunk_rows() {
+    if (const char* v = std::getenv("BASALT_MUSEGLIMMER_PROMPT_CHUNK"); v && *v) {
+        const int c = std::atoi(v);
+        if (c == 2048 || c == 4096) return c;
+    }
+    return kChunk;
+}
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
-constexpr int prompt_grid(int64_t interval) {
-    return interval % kChunk ? kCheckpointGrid : kChunk;
+inline int prompt_grid(int64_t interval) {
+    const int C = prompt_chunk_rows();
+    return interval % C ? std::min(kCheckpointGrid, C) : C;
 }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
@@ -394,7 +404,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
                       bool text_split = false, bool split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + prompt_chunk_rows() + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 /// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
