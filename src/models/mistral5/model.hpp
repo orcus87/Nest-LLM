@@ -41,12 +41,13 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card, or an NVFP3-DUAL (3.5 bpw) matrix quantized at load time.
+/// An MXFP8 matrix (type 46) [rows][K] on the card, or an NVFP3-DUAL (3.5 bpw) / NVFP4 (4.5 bpw) matrix quantized at load time.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
     bool nvfp3 = false;
+    bool nvfp4 = false;
     const uint8_t* nv3_base = nullptr;
     const uint8_t* nv3_hi = nullptr;
     const uint8_t* nv3_sc = nullptr;

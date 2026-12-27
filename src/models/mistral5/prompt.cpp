@@ -808,15 +808,16 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
 }
 
 void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
-    if (m.nvfp3) {
+    if (m.nvfp3 || m.nvfp4) {
         if (!nv3_mx8_tmp_) throw std::runtime_error("mistral5 prompt: nv3_mx8_tmp_ not allocated");
         const int64_t row_b = (m.K / 128) * 132;
         int64_t max_r = (int64_t) (kNv3Mx8Bytes / (uint64_t) row_b);
         max_r = (max_r / 128) * 128;
-        if (max_r <= 0) throw std::runtime_error("mistral5 prompt: NVFP3 dequant chunk too small");
+        if (max_r <= 0) throw std::runtime_error("mistral5 prompt: NVFP3/4 dequant chunk too small");
         for (int64_t r0 = 0; r0 < m.rows; r0 += max_r) {
             const int64_t nr = std::min(max_r, m.rows - r0);
-            nvfp3_dual_to_mxfp8(m.nv3_base, m.nv3_hi, m.nv3_sc, m.nv3_gscale, r0, nr, m.K, nv3_mx8_tmp_, st);
+            if (m.nvfp4) nvfp4_w4a8_to_mxfp8(m.nv3_base, m.nv3_sc, m.nv3_gscale, r0, nr, m.K, nv3_mx8_tmp_, st);
+            else nvfp3_dual_to_mxfp8(m.nv3_base, m.nv3_hi, m.nv3_sc, m.nv3_gscale, r0, nr, m.K, nv3_mx8_tmp_, st);
             const mx::DenseOut d{nv3_mx8_tmp_, nr, y + r0, m.rows};
             if (mx::dense_fits(m.K, &d, 1)) {
                 mx::dense(&d, 1, m.K, planes, rows, false, st);
@@ -851,10 +852,11 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
     const uint8_t* up_w = up.w;
-    if (up.nvfp3) {
+    if (up.nvfp3 || up.nvfp4) {
         if (!nv3_mx8_tmp_ || (uint64_t) up.rows * (uint64_t) (up.K / 128) * 132 > kNv3Mx8Bytes)
-            throw std::runtime_error("mistral5 prompt: NVFP3 mlp up exceeds 40 MiB dequant buffer");
-        nvfp3_dual_to_mxfp8(up.nv3_base, up.nv3_hi, up.nv3_sc, up.nv3_gscale, 0, up.rows, up.K, nv3_mx8_tmp_, st);
+            throw std::runtime_error("mistral5 prompt: NVFP3/4 mlp up exceeds 40 MiB dequant buffer");
+        if (up.nvfp4) nvfp4_w4a8_to_mxfp8(up.nv3_base, up.nv3_sc, up.nv3_gscale, 0, up.rows, up.K, nv3_mx8_tmp_, st);
+        else nvfp3_dual_to_mxfp8(up.nv3_base, up.nv3_hi, up.nv3_sc, up.nv3_gscale, 0, up.rows, up.K, nv3_mx8_tmp_, st);
         up_w = nv3_mx8_tmp_;
     }
     if (!up.paired && mx::dense_relu2_fits(up.K, up_w, up.rows, eb_.xq_h)) {
@@ -869,10 +871,11 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
         mx::run(u, st);
     }
     const uint8_t* dn_w = down.w;
-    if (down.nvfp3) {
+    if (down.nvfp3 || down.nvfp4) {
         if (!nv3_mx8_tmp_ || (uint64_t) down.rows * (uint64_t) (down.K / 128) * 132 > kNv3Mx8Bytes)
-            throw std::runtime_error("mistral5 prompt: NVFP3 mlp down exceeds 40 MiB dequant buffer");
-        nvfp3_dual_to_mxfp8(down.nv3_base, down.nv3_hi, down.nv3_sc, down.nv3_gscale, 0, down.rows, down.K, nv3_mx8_tmp_, st);
+            throw std::runtime_error("mistral5 prompt: NVFP3/4 mlp down exceeds 40 MiB dequant buffer");
+        if (down.nvfp4) nvfp4_w4a8_to_mxfp8(down.nv3_base, down.nv3_sc, down.nv3_gscale, 0, down.rows, down.K, nv3_mx8_tmp_, st);
+        else nvfp3_dual_to_mxfp8(down.nv3_base, down.nv3_hi, down.nv3_sc, down.nv3_gscale, 0, down.rows, down.K, nv3_mx8_tmp_, st);
         dn_w = nv3_mx8_tmp_;
     }
     const mx::DenseOut dd{dn_w, down.rows, y, down.rows};

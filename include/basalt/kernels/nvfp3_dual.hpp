@@ -70,7 +70,34 @@ void nvfp3_dual_mmvq_multi(const Nvfp3MultiMat* mats, int n, const void* x_q8_1,
 void nvfp3_dual_to_mxfp8(const uint8_t* base, const uint8_t* hi, const uint8_t* sc, float gscale,
                          int64_t row0, int64_t n_rows, int64_t K, uint8_t* dst_mxfp8, void* stream);
 
-/// Self-test verifying NVFP3-DUAL quantize (MXFP8 + Q8_0 + BF16->Q8_1) -> MMVQ exactness & bitwise column consistency.
+/// Self-test verifying NVFP3-DUAL quantize (MXFP8 + Q8_0 + BF16->Q8_1) & NVFP4 W4.5A8 -> MMVQ exactness.
 bool nvfp3_dual_selftest(std::string& err);
+
+// ---- NVFP4 (W4.5A8): 4-bit signed FP4-E2M1 codes [rows, K/2] + 7-bit UE4M3 micro-scales [rows, K/16] ----
+inline uint64_t nvfp4_w4a8_bytes(int64_t rows, int64_t K) noexcept {
+    auto a256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    return a256((uint64_t) rows * (uint64_t) (K / 2)) +
+           a256((uint64_t) rows * (uint64_t) (K / 16));
+}
+
+struct Nvfp4W4A8Planes {
+    uint8_t* codes = nullptr;   // [rows, K/2]
+    uint8_t* sc = nullptr;      // [rows, K/16]
+};
+
+inline Nvfp4W4A8Planes nvfp4_w4a8_split(uint8_t* arena, int64_t rows, int64_t K) noexcept {
+    auto a256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    const uint64_t b0 = a256((uint64_t) rows * (uint64_t) (K / 2));
+    return {arena, arena + b0};
+}
+
+bool nvfp4_w4a8_from_mxfp8(const uint8_t* src_mxfp8, int64_t rows, int64_t K, uint8_t* dst_arena,
+                           float* out_gscale, void* stream);
+
+void nvfp4_w4a8_mmvq(const uint8_t* codes, const uint8_t* sc, float gscale,
+                     const void* x_q8_1, float* y, int K, int rows, int ncols, void* stream);
+
+void nvfp4_w4a8_to_mxfp8(const uint8_t* codes, const uint8_t* sc, float gscale,
+                         int64_t row0, int64_t n_rows, int64_t K, uint8_t* dst_mxfp8, void* stream);
 
 }  // namespace basalt::kernels

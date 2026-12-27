@@ -706,6 +706,256 @@ __global__ void nvfp3_dual_to_mxfp8_kernel(const uint8_t* __restrict__ base, con
     }
 }
 
+// ---------- NVFP4 (W4.5A8): full 16-level E2M1 codes [rows, K/2] + 7-bit UE4M3 micro-scales [rows, K/16] ----------
+__global__ void mxfp8_to_nvfp4_w4a8_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K,
+                                           float gscale, uint8_t* __restrict__ dst_codes,
+                                           uint8_t* __restrict__ dst_sc) {
+    const int64_t n_sub = K / 16;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * n_sub) return;
+    const int64_t r = idx / n_sub;
+    const int64_t sb = idx - r * n_sub;
+
+    const int64_t mx_bi = r * (K / 128) + (sb >> 3);
+    const int g32 = (int) ((sb & 7) >> 1);
+    const int half16 = (int) (sb & 1);
+    const uint8_t* blk = src + mx_bi * kMxBlock;
+    const float mx_sc = ue8m0_to_f32(blk[g32]);
+    const uint8_t* q = blk + 4 + 32 * g32 + 16 * half16;
+
+    float w[16];
+    float bmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float v = e4m3_to_f32(q[i]) * mx_sc;
+        w[i] = v;
+        bmax = fmaxf(bmax, fabsf(v));
+    }
+    if (bmax == 0.0f || gscale <= 0.0f) {
+        dst_sc[r * n_sub + sb] = 0u;
+        *reinterpret_cast<uint2*>(dst_codes + r * (K / 2) + sb * 8) = make_uint2(0u, 0u);
+        return;
+    }
+
+    constexpr float kMult[9] = {0.72f, 0.80f, 0.86f, 0.92f, 0.96f, 1.00f, 1.05f, 1.12f, 1.20f};
+    const float raw_s = bmax / (6.0f * gscale);
+    float best_err = 1e38f;
+    uint8_t best_code = 1u;
+    float best_step = 1.0f;
+    uint8_t prev_code = 255u;
+
+    for (int mi = 0; mi < 9; ++mi) {
+        uint8_t code = f32_to_ue4m3(raw_s * kMult[mi]);
+        if (code == 0u) code = 1u;
+        if (code == prev_code) continue;
+        prev_code = code;
+        const float step = e4m3_to_f32(code) * gscale;
+        const float inv_step = 1.0f / step;
+        float err = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float av = fabsf(w[i]) * inv_step;
+            const float qm = (av < 0.25f) ? 0.0f : (av < 0.75f) ? 0.5f : (av < 1.25f) ? 1.0f
+                           : (av < 1.75f) ? 1.5f : (av < 2.50f) ? 2.0f : (av < 3.50f) ? 3.0f
+                           : (av < 5.00f) ? 4.0f : 6.0f;
+            const float diff = fabsf(w[i]) - qm * step;
+            err += diff * diff;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_code = code;
+            best_step = step;
+        }
+    }
+
+    const float inv_step = 1.0f / best_step;
+    uint32_t lo32 = 0u, hi32 = 0u;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float av = fabsf(w[i]) * inv_step;
+        const uint32_t m3 = (av < 0.25f) ? 0u : (av < 0.75f) ? 1u : (av < 1.25f) ? 2u
+                          : (av < 1.75f) ? 3u : (av < 2.50f) ? 4u : (av < 3.50f) ? 5u
+                          : (av < 5.00f) ? 6u : 7u;
+        // Guarantee -0 is never emitted (so branchless (mag^smask)+(smask&0x01010101) has zero byte carry)
+        const uint32_t nib = m3 | ((m3 > 0u && w[i] < 0.0f) ? 8u : 0u);
+        if (i < 8) lo32 |= (nib << (4 * i));
+        else hi32 |= (nib << (4 * (i - 8)));
+    }
+    dst_sc[r * n_sub + sb] = best_code;
+    *reinterpret_cast<uint2*>(dst_codes + r * (K / 2) + sb * 8) = make_uint2(lo32, hi32);
+}
+
+// 4-op branchless full 16-level E2M1 unpack: 4 nibbles -> 4 signed int8 values representing (2 * E2M1) in [-12..+12].
+__device__ __forceinline__ uint32_t nv4_unpack_i8x4(uint32_t w16) {
+    const uint32_t mag = __byte_perm(0x03020100u, 0x0c080604u, w16 & 0x7777u);
+    const uint32_t smask = __byte_perm(0x00000000u, 0xFFFFFFFFu, (w16 & 0x8888u) >> 1);
+    return (mag ^ smask) + (smask & 0x01010101u);
+}
+
+template <int CT>
+__global__ void __launch_bounds__(256)
+nvfp4_w4a8_mmvq_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ sc, float half_gscale,
+                       const uint32_t* __restrict__ x_q8_1, float* __restrict__ y,
+                       int K, int rows, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    basalt::kernels::pdl_wait();
+    const int row0 = (int) blockIdx.x * 16;
+    const int col0 = (int) blockIdx.y * (8 * CT);
+    if (row0 >= rows || col0 >= ncols) return;
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int g_base_lane = g << 2;
+
+    const int64_t ra = (int64_t) row0 + g;
+    const int64_t rb = ra + 8;
+    const int64_t code_stride = (int64_t) K >> 1;
+    const int64_t sc_stride = (int64_t) K >> 4;
+    const int64_t x_col_words = (int64_t) (K / 32) * 9;
+
+    const uint8_t* ca_row = codes + ra * code_stride;
+    const uint8_t* cb_row = codes + rb * code_stride;
+    const uint8_t* sa_row = sc + ra * sc_stride;
+    const uint8_t* sb_row = sc + rb * sc_stride;
+
+    const uint32_t* xg[CT];
+    const uint32_t* x0[CT];
+    const uint32_t* x1[CT];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        const int cg = col0 + 8 * ct + g;
+        const int c0 = col0 + 8 * ct + 2 * t;
+        xg[ct] = (cg < ncols) ? (x_q8_1 + (int64_t) cg * x_col_words) : nullptr;
+        x0[ct] = (c0 < ncols) ? (x_q8_1 + (int64_t) c0 * x_col_words) : nullptr;
+        x1[ct] = (c0 + 1 < ncols) ? (x_q8_1 + (int64_t) (c0 + 1) * x_col_words) : nullptr;
+    }
+
+    float acc[CT][4] = {};
+    const int n_chunks = K >> 6;   // K / 64
+
+    for (int kc = wp; kc < n_chunks; kc += 8) {
+        // Coalesced loads: 32B codes across t=0..3 (8B uint2 per lane) + 4B sc (t=0)
+        const uint2 ca_w = __ldg(reinterpret_cast<const uint2*>(ca_row + kc * 32) + t);
+        const uint2 cb_w = __ldg(reinterpret_cast<const uint2*>(cb_row + kc * 32) + t);
+        const uint32_t sa_w = (t == 0) ? __ldg(reinterpret_cast<const uint32_t*>(sa_row + kc * 4)) : 0u;
+        const uint32_t sb_w = (t == 0) ? __ldg(reinterpret_cast<const uint32_t*>(sb_row + kc * 4)) : 0u;
+
+        const uint32_t sa_all = __shfl_sync(0xFFFFFFFFu, sa_w, g_base_lane);
+        const uint32_t sb_all = __shfl_sync(0xFFFFFFFFu, sb_w, g_base_lane);
+
+        float d8_0[CT], d8_1[CT];
+        const int half_shift = 16 * (t & 1);
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t ca_lo = __shfl_sync(0xFFFFFFFFu, ca_w.x, g_base_lane + s);
+            const uint32_t ca_hi = __shfl_sync(0xFFFFFFFFu, ca_w.y, g_base_lane + s);
+            const uint32_t cb_lo = __shfl_sync(0xFFFFFFFFu, cb_w.x, g_base_lane + s);
+            const uint32_t cb_hi = __shfl_sync(0xFFFFFFFFu, cb_w.y, g_base_lane + s);
+            const uint32_t wa16 = (((t < 2) ? ca_lo : ca_hi) >> half_shift) & 0xFFFFu;
+            const uint32_t wb16 = (((t < 2) ? cb_lo : cb_hi) >> half_shift) & 0xFFFFu;
+
+            const uint32_t a0 = nv4_unpack_i8x4(wa16);
+            const uint32_t a1 = nv4_unpack_i8x4(wb16);
+            const float d4a = ue4m3_fast((sa_all >> (8 * s)) & 0x7Fu);
+            const float d4b = ue4m3_fast((sb_all >> (8 * s)) & 0x7Fu);
+
+            const int u = (kc << 1) + (s >> 1);
+            const int a_off = 1 + 4 * (s & 1) + t;
+
+            if ((s & 1) == 0) {
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) {
+                    d8_0[ct] = x0[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
+                    d8_1[ct] = x1[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
+                }
+            }
+
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                if (ct > 0 && col0 + 8 * ct >= ncols) break;
+                const uint32_t b0 = xg[ct] ? __ldg(xg[ct] + 9 * u + a_off) : 0u;
+                int si[4];
+                mma_s8_k16(si, a0, a1, b0);
+                acc[ct][0] += (d8_0[ct] * d4a) * (float) si[0];
+                acc[ct][1] += (d8_1[ct] * d4a) * (float) si[1];
+                acc[ct][2] += (d8_0[ct] * d4b) * (float) si[2];
+                acc[ct][3] += (d8_1[ct] * d4b) * (float) si[3];
+            }
+        }
+    }
+
+    __shared__ float smem[8][8 * CT][16];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        const int c_loc0 = 8 * ct + 2 * t;
+        smem[wp][c_loc0][g] = acc[ct][0];
+        smem[wp][c_loc0 + 1][g] = acc[ct][1];
+        smem[wp][c_loc0][g + 8] = acc[ct][2];
+        smem[wp][c_loc0 + 1][g + 8] = acc[ct][3];
+    }
+    __syncthreads();
+
+    const int n_out_elem = 16 * 8 * CT;
+    for (int idx = tid; idx < n_out_elem; idx += 256) {
+        const int r = idx & 15;
+        const int c_loc = idx >> 4;
+        const int col = col0 + c_loc;
+        if (col < ncols) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += smem[w][c_loc][r];
+            y[(int64_t) col * rows + row0 + r] = sum * half_gscale;
+        }
+    }
+#endif
+}
+
+__global__ void nvfp4_w4a8_to_mxfp8_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ sc,
+                                           float gscale, int64_t row0, int64_t n_rows, int64_t K,
+                                           uint8_t* __restrict__ dst) {
+    const int64_t ng32 = K / 32;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * ng32) return;
+    const int64_t lr = idx / ng32;
+    const int64_t gr = row0 + lr;
+    const int64_t g = idx - lr * ng32;
+
+    const int64_t mx_bi = lr * (K / 128) + (g >> 2);
+    const int g_in_blk = (int) (g & 3);
+    uint8_t* blk = dst + mx_bi * kMxBlock;
+
+    constexpr float kE2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float vals[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int64_t sb = (g << 1) + h;
+        const float step = e4m3_to_f32((uint8_t) (sc[gr * (K / 16) + sb] & 0x7Fu)) * gscale;
+        const uint2 cw = *reinterpret_cast<const uint2*>(codes + gr * (K / 2) + sb * 8);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t nib = ((i < 8 ? cw.x : cw.y) >> (4 * (i & 7))) & 0xFu;
+            const float v = ((nib & 8u) ? -1.0f : 1.0f) * kE2M1[nib & 7u] * step;
+            vals[16 * h + i] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+    }
+
+    const uint8_t u8 = amax_to_ue8m0(amax);
+    blk[g_in_blk] = u8;
+    const float sc_mx = ue8m0_to_f32(u8);
+    const float inv_sc = (sc_mx > 0.0f) ? (1.0f / sc_mx) : 0.0f;
+    uint8_t* out_q = blk + 4 + 32 * g_in_blk;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        out_q[i] = (uint8_t) __nv_cvt_float_to_fp8(vals[i] * inv_sc, __NV_SATFINITE, __NV_E4M3);
+    }
+}
+
 }  // namespace
 
 bool nvfp3_dual_from_mxfp8(const uint8_t* src_mxfp8, int64_t rows, int64_t K, uint8_t* dst_arena,
@@ -726,7 +976,7 @@ bool nvfp3_dual_from_mxfp8(const uint8_t* src_mxfp8, int64_t rows, int64_t K, ui
 
     float amax = 0.0f;
     std::memcpy(&amax, &h_amax_bits, sizeof(float));
-    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 64.0f), 1e-6f) : 1.0f;
+    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 448.0f), 1e-12f) : 1.0f;
     *out_gscale = gscale;
 
     const Nvfp3Planes p = nvfp3_dual_split(dst_arena, rows, K);
@@ -754,7 +1004,7 @@ bool nvfp3_dual_from_bf16(const uint16_t* src_bf16, int64_t rows, int64_t K, uin
 
     float amax = 0.0f;
     std::memcpy(&amax, &h_amax_bits, sizeof(float));
-    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 64.0f), 1e-6f) : 1.0f;
+    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 448.0f), 1e-12f) : 1.0f;
     *out_gscale = gscale;
 
     const Nvfp3Planes p = nvfp3_dual_split(dst_arena, rows, K);
@@ -782,7 +1032,7 @@ bool nvfp3_dual_from_q8_0(const uint8_t* src_q8_0, int64_t rows, int64_t K, uint
 
     float amax = 0.0f;
     std::memcpy(&amax, &h_amax_bits, sizeof(float));
-    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 64.0f), 1e-6f) : 1.0f;
+    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 448.0f), 1e-12f) : 1.0f;
     *out_gscale = gscale;
 
     const Nvfp3Planes p = nvfp3_dual_split(dst_arena, rows, K);
@@ -1054,11 +1304,163 @@ bool nvfp3_dual_selftest(std::string& err) {
         }
     }
 
+    // 3. Test NVFP4 (W4.5A8) quantize + MMVQ parity across ncols = 1, 5, 16, 32
+    uint8_t* d_nv4 = nullptr;
+    cudaMalloc(&d_nv4, (size_t) nvfp4_w4a8_bytes(R, K));
+    float gscale_nv4 = 1.0f;
+    if (!nvfp4_w4a8_from_mxfp8(d_mx, R, K, d_nv4, &gscale_nv4, st)) {
+        err = "nvfp4_w4a8_from_mxfp8 failed";
+        cudaStreamDestroy(st); cudaFree(d_x_bf16); cudaFree(d_xq); cudaFree(d_y);
+        cudaFree(d_mx); cudaFree(d_q8); cudaFree(d_nv3); cudaFree(d_nv3_q8); cudaFree(d_nv4); cudaFree(d_mx_rt);
+        return false;
+    }
+    const Nvfp4W4A8Planes p4 = nvfp4_w4a8_split(d_nv4, R, K);
+    nvfp4_w4a8_to_mxfp8(p4.codes, p4.sc, gscale_nv4, 0, R, K, d_mx_rt, st);
+    cudaStreamSynchronize(st);
+
+    std::vector<uint8_t> h_nv4((size_t) nvfp4_w4a8_bytes(R, K));
+    cudaMemcpy(h_nv4.data(), d_nv4, h_nv4.size(), cudaMemcpyDeviceToHost);
+    const Nvfp4W4A8Planes hp4 = nvfp4_w4a8_split(h_nv4.data(), R, K);
+    constexpr float kE2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    std::vector<float> h_w_nv4((size_t) R * K, 0.0f);
+    double mse4 = 0.0, ref4 = 0.0;
+    for (int r = 0; r < R; ++r) {
+        for (int sb = 0; sb < K / 16; ++sb) {
+            const uint8_t sc_b = hp4.sc[r * (K / 16) + sb] & 0x7Fu;
+            const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sc_b, __NV_E4M3);
+            const float step = __half2float(__ushort_as_half(hr.x)) * gscale_nv4;
+            uint32_t lo32 = 0, hi32 = 0;
+            std::memcpy(&lo32, hp4.codes + r * (K / 2) + sb * 8, 4);
+            std::memcpy(&hi32, hp4.codes + r * (K / 2) + sb * 8 + 4, 4);
+            for (int i = 0; i < 16; ++i) {
+                const uint32_t nib = ((i < 8 ? lo32 : hi32) >> (4 * (i & 7))) & 0xFu;
+                const float v = ((nib & 8u) ? -1.0f : 1.0f) * kE2M1[nib & 7u] * step;
+                const float wr = h_w_ref[(size_t) r * K + sb * 16 + i];
+                h_w_nv4[(size_t) r * K + sb * 16 + i] = v;
+                mse4 += (double) (v - wr) * (v - wr);
+                ref4 += (double) wr * wr;
+            }
+        }
+    }
+    const double rel_rmse_nv4 = std::sqrt(mse4 / ref4);
+    if (rel_rmse_nv4 > 0.13) {
+        err = "unexpectedly high NVFP4 quant RMSE: " + std::to_string(rel_rmse_nv4);
+        cudaStreamDestroy(st); cudaFree(d_x_bf16); cudaFree(d_xq); cudaFree(d_y);
+        cudaFree(d_mx); cudaFree(d_q8); cudaFree(d_nv3); cudaFree(d_nv3_q8); cudaFree(d_nv4); cudaFree(d_mx_rt);
+        return false;
+    }
+    std::vector<float> h_y4_ref((size_t) max_cols * R, 0.0f);
+    for (int c = 0; c < max_cols; ++c) {
+        const uint8_t* col_xq = h_xq.data() + (size_t) c * (K / 32) * 36;
+        for (int r = 0; r < R; ++r) {
+            double acc = 0.0;
+            for (int u = 0; u < K / 32; ++u) {
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, col_xq + u * 36, 2);
+                const float d_q8 = __half2float(__ushort_as_half(d_bits));
+                const int8_t* qs = reinterpret_cast<const int8_t*>(col_xq + u * 36 + 4);
+                for (int j = 0; j < 32; ++j)
+                    acc += (double) h_w_nv4[(size_t) r * K + u * 32 + j] * ((double) qs[j] * d_q8);
+            }
+            h_y4_ref[(size_t) c * R + r] = (float) acc;
+        }
+    }
+    std::vector<float> col0_nv4_nc1;
+    for (int nc : {1, 5, 16, 32}) {
+        cudaMemsetAsync(d_y, 0, (size_t) nc * R * sizeof(float), st);
+        nvfp4_w4a8_mmvq(p4.codes, p4.sc, gscale_nv4, d_xq, d_y, K, R, nc, st);
+        cudaStreamSynchronize(st);
+        std::vector<float> h_y((size_t) nc * R);
+        cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        float max_diff = 0.0f;
+        for (int i = 0; i < nc * R; ++i) max_diff = std::max(max_diff, std::fabs(h_y[i] - h_y4_ref[i]));
+        if (max_diff > 1e-4f) {
+            err = "nvfp4_w4a8_mmvq parity fail at ncols=" + std::to_string(nc) + " max_diff=" + std::to_string(max_diff);
+            cudaStreamDestroy(st); cudaFree(d_x_bf16); cudaFree(d_xq); cudaFree(d_y);
+            cudaFree(d_mx); cudaFree(d_q8); cudaFree(d_nv3); cudaFree(d_nv3_q8); cudaFree(d_nv4); cudaFree(d_mx_rt);
+            return false;
+        }
+        if (nc == 1) col0_nv4_nc1.assign(h_y.begin(), h_y.begin() + R);
+        else {
+            for (int r = 0; r < R; ++r) {
+                if (h_y[r] != col0_nv4_nc1[r]) {
+                    err = "nvfp4_w4a8_mmvq bitwise mismatch col0 ncols=" + std::to_string(nc);
+                    cudaStreamDestroy(st); cudaFree(d_x_bf16); cudaFree(d_xq); cudaFree(d_y);
+                    cudaFree(d_mx); cudaFree(d_q8); cudaFree(d_nv3); cudaFree(d_nv3_q8); cudaFree(d_nv4); cudaFree(d_mx_rt);
+                    return false;
+                }
+            }
+        }
+    }
+
     cudaStreamDestroy(st);
     cudaFree(d_x_bf16); cudaFree(d_xq); cudaFree(d_y);
-    cudaFree(d_mx); cudaFree(d_q8); cudaFree(d_nv3); cudaFree(d_nv3_q8); cudaFree(d_mx_rt);
-    basalt::log::info("basalt nvfp3", "NVFP3-DUAL selftest PASS (mx_rmse=%.4f, q8_rmse=%.4f, bf16->q8_1 + mmvq ncols=1/5/16/32 exact)", rel_rmse, rel_rmse_q8);
+    cudaFree(d_mx); cudaFree(d_q8); cudaFree(d_nv3); cudaFree(d_nv3_q8); cudaFree(d_nv4); cudaFree(d_mx_rt);
+    basalt::log::info("basalt nvfp3", "NVFP3-DUAL & NVFP4 selftest PASS (nv3_rmse=%.4f, q8_rmse=%.4f, nv4_rmse=%.4f, ncols=1/5/16/32 exact)", rel_rmse, rel_rmse_q8, rel_rmse_nv4);
     return true;
+}
+
+bool nvfp4_w4a8_from_mxfp8(const uint8_t* src_mxfp8, int64_t rows, int64_t K, uint8_t* dst_arena,
+                           float* out_gscale, void* stream) {
+    if (!src_mxfp8 || !dst_arena || !out_gscale || rows <= 0 || K <= 0 || (rows % 16) != 0 || (K % 128) != 0)
+        return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    uint32_t* d_amax = nullptr;
+    if (cudaMalloc(&d_amax, sizeof(uint32_t)) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    cudaMemsetAsync(d_amax, 0, sizeof(uint32_t), st);
+    const int64_t n_blocks = rows * (K / 128);
+    const unsigned grid1 = (unsigned) std::min<int64_t>((n_blocks + 255) / 256, 4096);
+    mxfp8_amax_kernel<<<grid1, 256, 0, st>>>(src_mxfp8, n_blocks, d_amax);
+    uint32_t h_amax_bits = 0;
+    cudaMemcpyAsync(&h_amax_bits, d_amax, sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) { cudaFree(d_amax); return false; }
+    cudaFree(d_amax);
+
+    float amax = 0.0f;
+    std::memcpy(&amax, &h_amax_bits, sizeof(float));
+    const float gscale = (amax > 0.0f) ? std::max(amax / (6.0f * 448.0f), 1e-12f) : 1.0f;
+    *out_gscale = gscale;
+
+    const Nvfp4W4A8Planes p = nvfp4_w4a8_split(dst_arena, rows, K);
+    const int64_t n_sub = rows * (K / 16);
+    const unsigned grid2 = (unsigned) ((n_sub + 255) / 256);
+    mxfp8_to_nvfp4_w4a8_kernel<<<grid2, 256, 0, st>>>(src_mxfp8, rows, K, gscale, p.codes, p.sc);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void nvfp4_w4a8_mmvq(const uint8_t* codes, const uint8_t* sc, float gscale,
+                     const void* x_q8_1, float* y, int K, int rows, int ncols, void* stream) {
+    if (rows <= 0 || ncols <= 0 || K <= 0) return;
+    if ((rows % 16) != 0 || (K % 128) != 0)
+        throw std::runtime_error("nvfp4_w4a8_mmvq: rows must be %16==0 and K must be %128==0");
+    cudaStream_t st = (cudaStream_t) stream;
+    const uint32_t* xw = static_cast<const uint32_t*>(x_q8_1);
+    const float half_gscale = 0.5f * gscale;
+    const unsigned gx = (unsigned) (rows / 16);
+    if (ncols <= 8) {
+        basalt::kernels::launch_pdl(nvfp4_w4a8_mmvq_kernel<1>, dim3(gx, 1), dim3(256), 0, st,
+                                    codes, sc, half_gscale, xw, y, K, rows, ncols);
+    } else if (ncols <= 16) {
+        basalt::kernels::launch_pdl(nvfp4_w4a8_mmvq_kernel<2>, dim3(gx, 1), dim3(256), 0, st,
+                                    codes, sc, half_gscale, xw, y, K, rows, ncols);
+    } else {
+        const unsigned gy = (unsigned) ((ncols + 31) / 32);
+        basalt::kernels::launch_pdl(nvfp4_w4a8_mmvq_kernel<4>, dim3(gx, gy), dim3(256), 0, st,
+                                    codes, sc, half_gscale, xw, y, K, rows, ncols);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nvfp4_w4a8_mmvq: ") + cudaGetErrorString(e));
+}
+
+void nvfp4_w4a8_to_mxfp8(const uint8_t* codes, const uint8_t* sc, float gscale,
+                         int64_t row0, int64_t n_rows, int64_t K, uint8_t* dst_mxfp8, void* stream) {
+    if (n_rows <= 0 || K <= 0) return;
+    const int64_t n_grp = n_rows * (K / 32);
+    const unsigned grid = (unsigned) ((n_grp + 255) / 256);
+    nvfp4_w4a8_to_mxfp8_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        codes, sc, gscale, row0, n_rows, K, dst_mxfp8);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nvfp4_w4a8_to_mxfp8: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::kernels

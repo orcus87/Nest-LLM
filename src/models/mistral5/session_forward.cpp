@@ -142,6 +142,10 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         nvfp3_dual_mmvq(m.nv3_base, m.nv3_hi, m.nv3_sc, m.nv3_gscale, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
         return;
     }
+    if (m.nvfp4) {
+        nvfp4_w4a8_mmvq(m.nv3_base, m.nv3_sc, m.nv3_gscale, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
                                               (size_t) w.score_cap * sizeof(float), stream_))
         return;
@@ -553,7 +557,7 @@ void Session::glu(Work& w, float* h, int64_t n) {
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
     const bool apart = touched(w, At::Up) || touched(w, At::Down);   // the fused call shows no hidden row
-    if (!apart && !up.paired && !up.nvfp3 && !down.nvfp3 && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
+    if (!apart && !up.paired && !up.nvfp3 && !down.nvfp3 && !up.nvfp4 && !down.nvfp4 && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
         if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);

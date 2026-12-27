@@ -51,7 +51,7 @@ struct Dense {
         }
         uint64_t nb = t->bytes;
         if (t->type == 46 && nvfp3_want_tensor(name, nv3_mode) && t->shape.size() == 2) {
-            nb = nvfp3_dual_bytes((int64_t) t->shape[1], (int64_t) t->shape[0]);
+            nb = nvfp3_matrix_bytes((int64_t) t->shape[1], (int64_t) t->shape[0], nv3_mode);
         }
         bytes += (nb + 255) & ~uint64_t(255);
     }

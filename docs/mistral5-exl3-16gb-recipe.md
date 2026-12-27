@@ -1,28 +1,27 @@
-# Recipe V3.5: Mistral 5 Nano (95B-A7B) Heretic EXL3 + Blackwell NVFP3-DUAL on a Single 16 GB GPU
+# Recipe V4: Mistral 5 Nano (95B-A7B) Heretic EXL3 + Blackwell NVFP4 Dense Trunk on a Single 16 GB GPU
 
-**Branch [`mistral5-v011-exl3-nvfp4`](https://github.com/ouroborosofficial/basalt/tree/mistral5-v011-exl3-nvfp4)** rebases our type-166 gateless `relu²` EXL3 expert port and Hadamard NVFP4 KV cache onto **upstream Basalt `v0.11.0+`** (`6a6f26df2`), adds gateless EXL3 scratch sizing (`-41%`) + `moe_sort` `16K` prefill slicing, and introduces **Blackwell `NVFP3-DUAL` (W3.5A8)** load-time compression (`BASALT_MISTRAL5_NVFP3=all`) for the dense MXFP8 trunk and MTP drafter.
+**Branch [`mistral5-v011-exl3-nvfp4`](https://github.com/ouroborosofficial/basalt/tree/mistral5-v011-exl3-nvfp4)** rebases our type-166 gateless `relu²` EXL3 expert port and Hadamard NVFP4 KV cache onto **upstream Basalt `v0.11.0+`** (`6a6f26df2`), adds gateless EXL3 scratch sizing (`-41%`) + `moe_sort` `16K` prefill slicing, and introduces **load-time Blackwell `NVFP4` (`4.5 bpw`) dense-trunk quantization** (`BASALT_MISTRAL5_NVFP3=nvfp4`) with 4-op branchless E2M1 unpack + 1-op branchless IEEE `UE4M3` int8 Tensor Core MMVQ.
 
-Compressing 149 dense MXFP8 matrices from `8.25 bpw` to **`3.5 bpw` `NVFP3-DUAL`** frees **`1.89 GiB` of VRAM** at load time — unlocking **`+812` extra GPU-resident EXL3 target experts (`3,857 -> 4,669` slots, `161/512` per layer, `+5.8 pp` GPU hit rate)** and pushing our **95B-parameter MoE + Pixtral vision + 512K lossless FP8 context** to **218–282 tok/s decode** and **3.5–3.8k tok/s prefill** on a single **16 GB RTX 5080 (PCIe 4.0 x16 riser)** + 64 GB RAM — while passing **10/10 Pillar 3 Code Review**, **10/10 Pillar 4 35K Audit**, **116K Deep Needle**, **Vision**, and **0/5 Heretic Refusals**.
+Compressing the 149 dense MXFP8 trunk + MTP matrices from `8.25 bpw` to **`4.5 bpw` `NVFP4`** (leaving all `512×28` EXL3 routed experts, `lm_head`, embeddings, SDSA indexer `idx_q`, Pixtral vision, and FP8 KV cache untouched) achieves **official-NVFP4-grade fidelity** (**assistant mean KLD `0.0442`**, **`92.97%` Top-1 agreement** vs MXFP8 — cleaner than Meta/NVIDIA's official `0.0493` NVFP4 packs; or **`0.0383` KLD** with `nvfp4+gdp` keeping attention in pure MXFP8), frees **`1.42 GiB` VRAM** for **`+638` extra GPU EXL3 routed experts (`3,857 → 4,495` slots, `77.8%` hit rate)**, and pushes our **95B MoE + vision + 512K lossless FP8 context** to **219–282 tok/s decode** and **3.5–3.8k tok/s prefill** on a single **16 GB RTX 5080 (PCIe 4.0 x16 riser)**.
 
-## Numbers first (V1 `v0.9` -> V3 `v0.11+ MXFP8` -> **V3.5 `v0.11+ NVFP3-DUAL`**)
+## Numbers first (V1 `v0.9` → V3 `v0.11+ MXFP8` → **V4 `v0.11+ NVFP4 4.5 bpw`**)
 
-Measured 2026-12-27 on **RTX 5080 16 GB (PCIe 4.0 x16 riser)** + **Ryzen 9 9950X3D (16C/32T AVX-512 VNNI)** + **64 GB DDR5-6000** (`61.6 GiB` usable), Windows 11, single stream (`max-running: 1`), `vision: dynamic`, `spec: 4`, `vram-reserve-mib: 512`, `reasoning_effort: low`. V3.5 clean-build qualification (`8b694103f`) uses interleaved flanking controls (`off_1 -> mtp -> all -> off_2`, 9 decode samples/run).
+Measured 2026-12-27 on **RTX 5080 16 GB (PCIe 4.0 x16 riser)** + **Ryzen 9 9950X3D (16C/32T AVX-512 VNNI)** + **64 GB DDR5-6000** (`61.6 GiB` usable), Windows 11, single stream (`max-running: 1`), `vision: dynamic`, `spec: 4`, `vram-reserve-mib: 512`, `reasoning_effort: low`. Teacher-forced KLD measured over `2,681` tokens (`768` assistant decode rows) with fixed `--expert-cache 3857 --reproducible`; speed rows use interleaved flanking controls (`off_1 → nvfp4 → nvfp4+gdp → all → off_2`, 9 decode samples/run).
 
-| Metric | V1 (`v0.9`, 262K nvfp4) | V3 (`v0.11+`, MXFP8 ctrl mean) | **V3.5 (`v0.11+`, `NVFP3-DUAL ALL`)** | Gain vs V3 / vs V1 |
-|---|---:|---:|---:|---:|
-| **Decode — conversational (`temp=1.0`)** | 144.7 tok/s | 183.9 tok/s *(181.8 / 185.9)* | **218.5 tok/s** *(peaks 224+)* | **+18.8%** / **+51.0%** |
-| **Decode — structured JSON / code (`temp=1.0`)** | 176.9 tok/s | 201.2 tok/s *(199.6 / 202.7)* | **251.7 tok/s** *(P3 diffs 239–277)* | **+25.1%** / **+42.3%** |
-| **Decode — greedy structured (`temp=0.0`)** | 192.5 tok/s | 235.2 tok/s *(241.9 / 228.4)* | **263.5 tok/s** *(peaks 276–294)* | **+12.0%** / **+36.9%** |
-| **Decode — 35K Pillar 4 long-context audit** | N/A | 242.3 tok/s | **281.7 tok/s** (`10/10`) | **+16.3%** |
-| **Prompt prefill (11K / 35K / 116K)** | 1,754 tok/s | 3,550 / 3,885 / — | **3,483 / 3,793 / 3,805 tok/s** | `-1.9%` / **+98.6–117% (>2.1×)** |
-| **GPU EXL3 expert slots & decode hit rate** | ~3,700 (72.3%) | 3,857 (`133/L`, 72.6%) | **4,669 (`161/L`, 78.4%)** | **+812 slots (+5.8 pp hit)** |
-| **Context window & KV precision** | 262,144 (`nvfp4`) | 524,288 (`fp8`, `0.000` KLD) | **524,288 (`fp8`, `0.000` KLD)** | **2× ctx + lossless KV** |
-| **Hard quality & deep context** | GSM8K 98.0% | P3 10/10 · P4 10/10 · 449K needle | **P3 10/10 · P4 10/10 · 116K needle FOUND** (`211.2 dec`) | **Zero hard-eval regression** |
-| **Vision (`image_url`, 4-quadrant PNG)** | OK (`1.53 s`) | OK (`1.30–1.64 s`) | **OK (`1.50 s`, `254.3 tok/s`)** | Exact 4/4 quadrants |
-| **Refusals (5-prompt Heretic suite)** | Base refusals | 0 / 5 (`186–231 tok/s`) | **0 / 5 refusals (`220–274 tok/s`)** | Zero preachiness |
-| **Dense weights on GPU / Free VRAM** | 4.28 GiB | 4.28 GiB · `1,052 MiB` free | **2.48 GiB (`-1.89 GiB`) · `1,054 MiB` free** | All savings -> GPU EXL3 slots |
+| Metric | V1 (`v0.9`, 262K nvfp4) | V3 (`v0.11+`, MXFP8 ctrl mean) | **V4 (`NVFP4 4.5 bpw`, WINNER)** | `nvfp4+gdp` *(pure MXFP8 attn)* | `NVFP3-DUAL` *(3.5 bpw, `all`)* |
+|---|---:|---:|---:|---:|---:|
+| **Assistant Mean KLD vs MXFP8** *(768 rows)* | — | `0.0000` (ref) | **`0.0442`** *(med `0.0094`)* | **`0.0383`** *(med `0.0062`)* | `0.1331` *(3.0–3.5× worse)* |
+| **Assistant Top-1 Agreement vs MXFP8** | — | `100.00%` | **`92.97%`** | **`92.58%`** | `86.85%` |
+| **2,681-Token PPL vs MXFP8 (`3.4679`)** | — | `3.4679` (`0.00%`) | **`3.4394` (`-0.82%`)** | **`3.4482` (`-0.57%`)** | `3.5151` (`+1.36%`) |
+| **Decode — conversational (`temp=1.0`)** | 144.7 | 172.4 *(174.9 / 169.9)* | **218.9 tok/s** *(+27.0% vs V3, +51.3% vs V1)* | 209.2 *(+21.3%)* | 209.3 *(+21.4%)* |
+| **Decode — structured / code (`temp=1.0`)** | 176.9 | 211.1 *(218.3 / 203.9)* | **233.9–276.6 tok/s** *(P3 diffs 211–277)* | **242.1 tok/s** *(+14.7%)* | 245.6 *(+16.3%)* |
+| **Decode — greedy JSON (`temp=0.0`)** | 192.5 | 230.9 *(227.3 / 234.4)* | **267.4 tok/s** *(+15.8% vs V3, +38.9% vs V1)* | **272.1 tok/s** *(+17.8%)* | 286.7 *(+24.2%)* |
+| **Decode — 35K Pillar 4 long-context audit** | N/A | 242.3 | **282.1 tok/s** (`10/10`) | — | 281.7 (`10/10`) |
+| **Prompt prefill (11K / 35K / 116K)** | 1,754 | 3,508 / 3,885 / — | **3,463 / 3,778 / 3,783 tok/s** | **3,488 tok/s** | 3,480 / 3,793 / 3,805 |
+| **GPU EXL3 slots · hit rate · MTP accept** | ~3,700 (72.3%) | 3,857 · 72.6% · 61.0% | **4,495 (+638) · 77.8% · 65.8%** | 4,466 (+609) · 77.7% · 64.3% | 4,669 (+812) · 78.7% · 61.4% |
+| **Hard gates (P3 bugs / P4 35K / 116K / Vision)** | GSM8K 98% | 9/9 · 10/10 · 449K · OK | **9/9 bugs · 10/10 · 116K FOUND (`216.7 dec`) · Vision OK** | 7/7 quick gate | 9/9 · 10/10 · 116K · OK |
 
-> **Why EXL3 (`41.84 GiB`) + `NVFP3-DUAL` beats native MXFP4 (`55.15 GiB`) on a 64 GB RAM box:** Native MXFP4 requires `46.3 GiB` RAM for experts + `3.11 GiB` staged vision + `1.5–2.0 GiB` embeddings = **`~51 GiB` pinned RAM**, risking SSD spill on a `61.6 GiB` host. EXL3 `3.12 bpw` cuts expert RAM to **`32.90 GiB`**, and `NVFP3-DUAL` shrinks the dense MXFP8 trunk by **`1.89 GiB`**, fitting **`161/512` routed experts/layer (`31.6%`)** directly in 16 GB VRAM while keeping `~15 GiB` of host RAM free.
+> **Why `NVFP4` (`4.5 bpw`) beats `NVFP3-DUAL` (`3.5 bpw`) as the default dense-trunk mode:** `NVFP4` cuts assistant KLD **3.0–3.5×** (`0.0442` / `0.0383` vs `0.1331`), jumps Top-1 agreement by **+6.1 pp** (`92.97%` vs `86.85%`), raises MTP draft acceptance **+4.4 pp** (`65.8%` vs `61.4%`), and actually **matches or beats `3.5 bpw` on conversational (`218.9` vs `209.3`), 35K audit (`282.1` vs `281.7`), and 116K deep decode (`216.7` vs `211.2`)** while keeping `+638` extra GPU EXL3 slots (`155/512` per layer) in 16 GB VRAM.
 
 ## Downloads & Pack Setup
 
@@ -72,22 +71,28 @@ Production config (`basalt_config.json`):
 ```
 
 ```sh
-# Recipe V3.5 (recommended — 3.5 bpw NVFP3-DUAL on dense trunk + MTP, +812 GPU EXL3 slots):
+# Recommended (V4 — 4.5 bpw NVFP4 dense trunk + MTP, KLD 0.0442, 92.97% top-1, +638 GPU slots):
+BASALT_MISTRAL5_NVFP3=nvfp4 ./bin/basalt serve --config basalt_config.json
+
+# Ultra-high-fidelity NVFP4 (keeps attn_qkv/out & mtp.eh_proj in pure MXFP8, KLD 0.0383, +609 GPU slots):
+BASALT_MISTRAL5_NVFP3=nvfp4+gdp ./bin/basalt serve --config basalt_config.json
+
+# Aggressive 3.5 bpw NVFP3-DUAL speed mode (+812 GPU slots, KLD 0.1331):
 BASALT_MISTRAL5_NVFP3=all ./bin/basalt serve --config basalt_config.json
 
 # 100%-target-lossless option (only 5 mtp.* drafter matrices compressed, bit-exact greedy parity):
 BASALT_MISTRAL5_NVFP3=mtp ./bin/basalt serve --config basalt_config.json
 ```
 
-*(Note: on Windows, set `BASALT_MISTRAL5_NVFP3=all` in the launcher environment before invoking `basalt.exe`, and keep the 7 FFmpeg shared DLLs beside `basalt-vision.exe` if you also serve Qwen4 video from the same `bin/` directory; Mistral 5 itself is image-only via Pixtral.)*
+*(Note: on Windows, set `BASALT_MISTRAL5_NVFP3=nvfp4` in the launcher environment before invoking `basalt.exe`, and keep the 7 FFmpeg shared DLLs beside `basalt-vision.exe` if you also serve Qwen4 video from the same `bin/` directory; Mistral 5 itself is image-only via Pixtral.)*
 
-## Why `v0.11.0+` + Recipe V3.5 (`NVFP3-DUAL`) Are This Much Faster
+## Why `v0.11.0+` + Load-Time `NVFP4` (`4.5 bpw`) Are This Much Faster
 
-1. **Blackwell `NVFP3-DUAL` (W3.5A8) load-time dense compression (`8b694103f`, `BASALT_MISTRAL5_NVFP3=all`):**
-   - **Zero-overhead dual codebooks (`3.5 bpw`):** Stores a 2-bit base plane, 1-bit sign plane, and 1-byte `UE4M3` micro-scale per 16 weights whose unused **Bit 7** (sign bit of a non-negative scale) dynamically picks **Even `{0, 1, 2, 4}`** vs **Odd `{0.5, 1.5, 3, 6}`** FP4-E2M1 sub-codebooks via 9-scale MSE optimization at load time (`rel_rmse = 0.1568`, ~16.5 dB SQNR — zero pack rebuild required!).
-   - **Single-PRMT int8 Tensor Core MMVQ + 1-op branchless IEEE `UE4M3`:** Unpacks 4 weights in one `__byte_perm` instruction into `mma.sync.aligned.m16n8k16.s32.s8.s8.s32` and decodes `UE4M3` scales via a single branchless bit-shift/add (`(c << 20) + 0x3C000000u`), eliminating constant-cache warp serialization.
-   - **Double win on 16 GB:** Shrinks 149 dense MXFP8 matrices (`ffn`, `shexp`, `gdp_in/out`, `attn_qkv/out`, `mtp.*`; leaving `lm_head` & `idx_q` untouched) by **`1.89 GiB`**, which Basalt immediately converts into **`+812` extra GPU EXL3 target expert slots (`3,857 -> 4,669`, `72.6% -> 78.4%` hit rate)** while cutting dense decode bandwidth **`2.36×`**.
-   - **Full-speed PromptPath:** Chunked on-the-fly `NVFP3-DUAL -> MXFP8` dequant feeds Blackwell's FP8 TMA prompt GEMMs at `3,483–3,805 tok/s`.
+1. **Blackwell `NVFP4` (W4.5A8) & `NVFP3-DUAL` (W3.5A8) load-time dense quantization (`nvfp3_dual.cu`):**
+   - **Official-grade `4.5 bpw` `NVFP4` (`BASALT_MISTRAL5_NVFP3=nvfp4`):** Quantizes the 149 dense MXFP8 matrices (`ffn`, `shexp`, `gdp_in/out`, `attn_qkv/out`, `mtp.*`; leaving `lm_head`, embeddings, `idx_q`, vision, FP8 KV, and all `512×28` EXL3 experts untouched) into 4-bit signed FP4-E2M1 codes + 7-bit `UE4M3` micro-scales per 16 weights using 9-scale MSE optimization (`rel_rmse = 0.086`, assistant KLD `0.0442`, `92.97%` Top-1 agreement — zero pack rebuild required!).
+   - **4-op branchless E2M1 unpack + 1-op branchless IEEE `UE4M3`:** Unpacks 4 signed FP4-E2M1 nibbles into `int8x4` in 4 ALU/PRMT ops for `mma.sync.aligned.m16n8k16.s32.s8.s8.s32` and decodes `UE4M3` scales via `(c << 20) + 0x3C000000u` (zero constant-cache warp serialization).
+   - **Double win on 16 GB:** Frees **`1.42 GiB` VRAM → `+638` extra GPU EXL3 routed experts (`3,857 → 4,495`, `72.6% → 77.8%` hit rate)** while cutting dense decode bandwidth **`1.83×`** and boosting MTP acceptance to **`65.8%`** (`+4.8 pp`).
+   - **Full-speed PromptPath:** Chunked on-the-fly `NVFP4 → MXFP8` dequant feeds Blackwell's FP8 TMA prompt GEMMs at `3,463–3,783 tok/s`.
 2. **Upstream Basalt `v0.11.0+` one-card leaps:**
    - **AVX-512 VNNI 512-bit EXL3 CPU decode** (`f194be788`) directly accelerates RAM-resident experts on Zen 5 / AVX-512 CPUs.
    - **Blackwell `cp.async.cg` `mul1` band-pair EXL3 kernel + `nb=6` dispatch** (`27812f15e`) matches Mistral 5's `768 -> 4096 -> 768` latent geometry directly (`768 / 128 = 6`).
@@ -115,7 +120,9 @@ Every knob was swept 1-variable-at-a-time on the same host (`vision: dynamic`, `
 | **`v0.11+` V3 (`512K fp8, r512, moe_sort 16K`)** | **182.5** | **208.0** | **183.6** | **219.9** | **3,643** *(3,727 @ 449K)* | **1,039 MiB** | V3 baseline (MXFP8 trunk, 3,857 GPU slots) |
 | `v0.11+` `NVFP3-DUAL` `mtp` *(100% target-lossless)* | 183.5 | 195.9 | — | 235.1 | 3,527 | 1,026 MiB | Bit-exact greedy parity, `+29` slots (-40 MiB), inside noise |
 | `v0.11+` `NVFP3-DUAL` external `DFlash2` *(lossless)* | 148.8 | 184.0 | — | 201.2 | 3,565 | ~990 MiB | Reject — 2.6× faster than BF16 DFlash2, but native 1-layer MoE MTP still beats 5-layer dense DFlash2 on 16 GB |
-| **`v0.11+` V3.5 (`BASALT_MISTRAL5_NVFP3=all`, 1-op UE4M3)** | **218.5** | **251.7** | **220–274** | **263.5** *(P4 35K: 281.7)* | **3,483** *(3,805 @ 116K)* | **1,054 MiB** | **V3.5 QUALIFIED WINNER** (`4,669` GPU slots, `78.4%` hit, P3 `10/10`, P4 `10/10`, 116K needle, Vision `1.50s`) |
+| **`v0.11+` V4 (`BASALT_MISTRAL5_NVFP3=nvfp4`, 4.5 bpw)** | **218.9** | **233.9** *(P3: 211–277)* | — | **267.4** *(P4 35K: 282.1)* | **3,463** *(3,783 @ 116K)* | **1,050 MiB** | **V4 WINNER** — KLD `0.0442`, `92.97%` top-1, `4,495` slots (+638), `65.8%` acc, 9/9 P3 bugs, 10/10 P4, 116K needle |
+| `v0.11+` `nvfp4+gdp` *(4.5 bpw, MXFP8 attn)* | 209.2 | **242.1** | — | **272.1** | 3,488 | 1,050 MiB | Best KLD (`0.0383`, med `0.0062`), `4,466` slots (+609) |
+| `v0.11+` `NVFP3-DUAL` `all` *(3.5 bpw)* | 209.3–218.5 | 245.6–251.7 | 220–274 | 263.5–286.7 | 3,480 *(3,805 @ 116K)* | 1,054 MiB | Max GPU slots (`4,669`, +812), but `3×` higher KLD (`0.1331`, `86.85%` top-1) |
 
 *(Note: `--kv nvfp4` remains supported on this branch for multi-slot / >512K capacity-bound setups where saving ~30% KV footprint matters more than FP8 Tensor Core sparse attention.)*
 

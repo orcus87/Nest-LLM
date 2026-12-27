@@ -369,10 +369,11 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         return false;
     }
     if (nvfp3_want_tensor(name, nv3_mode_)) {
-        const uint64_t nb3 = nvfp3_dual_bytes(rows, K);
+        const bool use_fp4 = nvfp3_is_nvfp4(nv3_mode_);
+        const uint64_t nb3 = nvfp3_matrix_bytes(rows, K, nv3_mode_);
         void* p = dense_buf(nb3);
         if (!p) {
-            err = "out of device memory loading NVFP3-DUAL " + name;
+            err = "out of device memory loading dense quant " + name;
             return false;
         }
         if (t->bytes > nv3_stage_cap_) {
@@ -381,25 +382,34 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
             nv3_stage_h_.resize(nv3_stage_cap_);
             if (cudaMalloc(&nv3_stage_d_, nv3_stage_cap_) != cudaSuccess) {
                 (void) cudaGetLastError();
-                err = "out of device memory allocating NVFP3 staging buffer";
+                err = "out of device memory allocating dense quant staging buffer";
                 return false;
             }
         }
         if (!platform::pread_all(fd_, nv3_stage_h_.data(), (size_t) t->bytes, t->offset)) {
-            err = "failed reading MXFP8 tensor for NVFP3-DUAL: " + name;
+            err = "failed reading MXFP8 tensor for dense quant: " + name;
             return false;
         }
         if (cudaMemcpy(nv3_stage_d_, nv3_stage_h_.data(), (size_t) t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "cudaMemcpy failed for NVFP3-DUAL: " + name;
+            err = "cudaMemcpy failed for dense quant: " + name;
             return false;
         }
         float gscale = 1.0f;
-        if (!nvfp3_dual_from_mxfp8(nv3_stage_d_, rows, K, static_cast<uint8_t*>(p), &gscale, nullptr)) {
-            err = "nvfp3_dual_from_mxfp8 failed for " + name;
-            return false;
+        if (use_fp4) {
+            if (!nvfp4_w4a8_from_mxfp8(nv3_stage_d_, rows, K, static_cast<uint8_t*>(p), &gscale, nullptr)) {
+                err = "nvfp4_w4a8_from_mxfp8 failed for " + name;
+                return false;
+            }
+            const Nvfp4W4A8Planes pl = nvfp4_w4a8_split(static_cast<uint8_t*>(p), rows, K);
+            m = {nullptr, rows, K, false, false, true, pl.codes, nullptr, pl.sc, gscale};
+        } else {
+            if (!nvfp3_dual_from_mxfp8(nv3_stage_d_, rows, K, static_cast<uint8_t*>(p), &gscale, nullptr)) {
+                err = "nvfp3_dual_from_mxfp8 failed for " + name;
+                return false;
+            }
+            const Nvfp3Planes pl = nvfp3_dual_split(static_cast<uint8_t*>(p), rows, K);
+            m = {nullptr, rows, K, false, true, false, pl.base, pl.hi, pl.sc, gscale};
         }
-        const Nvfp3Planes pl = nvfp3_dual_split(static_cast<uint8_t*>(p), rows, K);
-        m = {nullptr, rows, K, false, true, pl.base, pl.hi, pl.sc, gscale};
         weight_bytes_ += nb3;
         ++nv3_count_;
         nv3_saved_bytes_ += (t->bytes > nb3 ? (t->bytes - nb3) : 0);
@@ -642,8 +652,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         std::vector<uint8_t>().swap(nv3_stage_h_);
     }
     if (nv3_count_ > 0) {
-        basalt::log::info("basalt mistral5", "NVFP3-DUAL (mode=%d): quantized %d dense MXFP8 matrices -> 3.5 bpw, saved %.2f GiB (%.0f MiB) VRAM for extra GPU experts!",
-                          (int) nv3_mode_, nv3_count_, (double) nv3_saved_bytes_ / (double) kGiB, (double) nv3_saved_bytes_ / (double) kMiB);
+        basalt::log::info("basalt mistral5", "%s (mode=%d): quantized %d dense MXFP8 matrices -> %.1f bpw, saved %.2f GiB (%.0f MiB) VRAM for extra GPU experts!",
+                          nvfp3_is_nvfp4(nv3_mode_) ? "NVFP4" : "NVFP3-DUAL", (int) nv3_mode_, nv3_count_,
+                          nvfp3_is_nvfp4(nv3_mode_) ? 4.5 : 3.5,
+                          (double) nv3_saved_bytes_ / (double) kGiB, (double) nv3_saved_bytes_ / (double) kMiB);
     }
 
     if (want_df2) {
@@ -818,7 +830,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || m.nvfp3 || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        if (!m.w || m.nvfp3 || m.nvfp4 || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;
