@@ -46,6 +46,24 @@ bool stq_prompt_ugu_bf16() {
     return on;
 }
 
+int stq_prompt_fast_norm2() {
+    static const int mode = [] {
+        const char* v = std::getenv("BASALT_STQ_FAST_NORM2");
+        if (!v || !*v) return 1;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+
+int stq_prompt_short_strip() {
+    static const int mode = [] {
+        const char* v = std::getenv("BASALT_STQ_SHORT_STRIP");
+        if (!v || !*v) return 1;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+
 }  // namespace basalt::kernels
 
 namespace basalt::kernels::stq_detail {
@@ -133,7 +151,25 @@ __device__ __forceinline__ void quant128_mxfp8(float v, uint8_t* sbuf4, uint8_t*
         reinterpret_cast<uint32_t*>(scales)[(size_t) blk * (size_t) all_rows + row] =
             *reinterpret_cast<const uint32_t*>(sbuf4);
     }
-    __syncthreads();
+}
+
+// 128-point Sylvester-Hadamard transform synchronized with a named 128-thread barrier (`bar_id` in 1..15)
+// so independent 4-warp groups inside a 1024-thread CTA never stall each other (100% bit-exact to fwht128).
+__device__ __forceinline__ float fwht128_bar(float v, float* sm, int i, int bar_id) {
+#pragma unroll
+    for (int len = 1; len < 32; len <<= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, v, len);
+        v = (i & len) ? o - v : v + o;
+    }
+#pragma unroll
+    for (int len = 32; len < kHad; len <<= 1) {
+        sm[i] = v;
+        asm volatile("bar.sync %0, 128;\n" :: "r"(bar_id) : "memory");
+        const float o = sm[i ^ len];
+        v = (i & len) ? o - v : v + o;
+        asm volatile("bar.sync %0, 128;\n" :: "r"(bar_id) : "memory");
+    }
+    return v * 0.08838834764831845f;
 }
 
 // ---- Stage 1a: input Hadamard-128 + MXFP8 quantize (single matrix or dual gate+up) -----------------------------------
@@ -142,7 +178,7 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x
                                                                    const uint16_t* suh1, uint8_t* codes,
                                                                    uint8_t* scales, int K, int M, int n_mat) {
     __shared__ float sm[kHad];
-    alignas(16) __shared__ uint8_t sbuf[132];
+    alignas(4) __shared__ uint8_t sbuf[4];
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int nb = K / kHad;
@@ -237,6 +273,91 @@ __global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kerne
                 }
             }
             __syncthreads();
+        }
+    }
+}
+
+// Fast bit-exact variant of stq_prompt_norm_mxfp8_in_kernel:
+//   - Identical 1024-thread inv_rms reduction order (part[32])
+//   - Independent 128-thread named barriers (`bar.sync grp+1, 128`) eliminate 84 full-1024-thread stalls
+//   - Register warp-shuffle 4-byte E4M3 packing eliminates sbuf[8][136] SMEM bounce & 28 extra barriers
+//   - Group-uniform early exit skips idle groups on partial tail iterations (e.g. blk 52..55 on K=6656)
+__global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_fast_kernel(
+    const float* x, const float* norm_w, float eps, const uint16_t* suh0, const uint16_t* suh1,
+    uint8_t* codes, uint8_t* scales, int K, int M) {
+    __shared__ float part[kNormMxThreads / 32];
+    __shared__ float inv_s;
+    __shared__ float sm[8][kHad];
+    alignas(4) __shared__ uint8_t sbuf[8][2][2][4];
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int grp = tid >> 7, i128 = tid & 127;
+    const int nb = K / kHad;
+    const int n_iter = (nb + 7) >> 3;
+    const float* xr = x + (size_t) t * (size_t) K;
+
+    float xv[kNormMxHeld];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kNormMxHeld; ++j) {
+        const int blk = j * 8 + grp;
+        if (blk < nb) {
+            const float v = xr[(size_t) blk * kHad + (size_t) i128];
+            xv[j] = v;
+            ss += v * v;
+        } else {
+            xv[j] = 0.0f;
+        }
+    }
+    float wsum = ss;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+    if ((tid & 31) == 0) part[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < kNormMxThreads / 32; ++i) s += part[i];
+        inv_s = 1.0f / sqrtf(s / (float) K + eps);
+    }
+    __syncthreads();
+    const float inv_rms = inv_s;
+
+    const int n_mat = suh1 ? 2 : 1;
+    const int bar_id = grp + 1;
+    const int w = i128 >> 5, lane = i128 & 31;
+    for (int j = 0; j < n_iter; ++j) {
+        const int blk = j * 8 + grp;
+        if (blk >= nb) break;   // group-uniform: all 128 threads in grp share blk
+        const int idx = blk * kHad + i128;
+        const float xn = xv[j] * inv_rms * __ldg(norm_w + idx);
+        const int jbuf = j & 1;
+        for (int m = 0; m < n_mat; ++m) {
+            const uint16_t* suh = m == 0 ? suh0 : suh1;
+            const float sv = __half2float(__ushort_as_half(__ldg(suh + idx)));
+            const float vh = fwht128_bar(xn * sv, sm[grp], i128, bar_id);
+            float amax = fabsf(vh);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            uint8_t sb;
+            float inv;
+            ue8m0_from_amax(amax, sb, inv);
+            const uint32_t c0 = (uint32_t) (uint8_t) __nv_cvt_float_to_fp8(vh * inv, __NV_SATFINITE, __NV_E4M3);
+            const uint32_t c1 = __shfl_down_sync(0xffffffffu, c0, 1);
+            const uint32_t c2 = __shfl_down_sync(0xffffffffu, c0, 2);
+            const uint32_t c3 = __shfl_down_sync(0xffffffffu, c0, 3);
+            const size_t row = (size_t) m * (size_t) M + (size_t) t;
+            if ((lane & 3) == 0) {
+                reinterpret_cast<uint32_t*>(codes + row * (size_t) K + (size_t) blk * kHad)[i128 >> 2] =
+                    c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+            }
+            if (lane == 0) sbuf[grp][jbuf][m][w] = sb;
+            asm volatile("bar.sync %0, 128;\n" :: "r"(bar_id) : "memory");
+            if (i128 == 0) {
+                reinterpret_cast<uint32_t*>(scales)[(size_t) blk * (size_t) (n_mat * M) + row] =
+                    *reinterpret_cast<const uint32_t*>(sbuf[grp][jbuf][m]);
+            }
         }
     }
 }
@@ -849,7 +970,8 @@ void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8
     ensure_mxfp8_smem();
     MxGemmArgs a{a_codes, a_scales, w_codes, w_scales, svh0, svh1, out, ld_y, K, M, row0, strip_rows, n_mat, act_row0, act_rows,
                  out_bf16 ? 1 : 0};
-    if (M > kTmMinRows) {
+    const int tm_min = basalt::kernels::stq_prompt_short_strip() >= 2 ? 256 : kTmMinRows;
+    if (M > tm_min) {
         TmaGemmArgs t{};
         code_map(&t.act, a_codes, act_rows, K, kTmBT);
         code_map(&t.wgt, w_codes, (int64_t) n_mat * strip_rows, K, kTmBR);
@@ -874,11 +996,26 @@ int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
     return std::min(cap_rows, aligned);
 }
 
+// Balanced strip width for non-TMA short chunks (M <= tm_min): avoids tiny tail strips and fills all SMs.
+int balance_short_strip(int total, int fit) {
+    if (fit >= total) return total;
+    if (fit < 128) return fit;
+    const int n_strips = (total + fit - 1) / fit;
+    const int per = ((total + n_strips - 1) / n_strips + 127) / 128 * 128;
+    return std::min(fit, per);
+}
+
 // The strip width of a [total][K] matrix for M tokens: of those that fit, the one whose launches take the fewest rounds of
 // one tile per SM (a strip of 8 tiles x 16 token tiles on 70 SMs is two rounds, the second 58 tiles full).
 int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
     const int fit = max_strip_rows_for(free_bytes, K, 1, total);
-    if (M <= kTmMinRows || fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
+    const int short_mode = basalt::kernels::stq_prompt_short_strip();
+    const int tm_min = short_mode >= 2 ? 256 : kTmMinRows;
+    if (M <= tm_min) {
+        if (short_mode >= 1) return balance_short_strip(total, fit);
+        return std::min(fit, StqPromptScratch::kStripRows);
+    }
+    if (fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
     const int sms = current_device_sm_count();
     const int tok = (M + kTmBT - 1) / kTmBT, all = (total + kTmBR - 1) / kTmBR;
     const auto rounds = [&](int t) { return (t * tok + sms - 1) / sms; };
@@ -914,8 +1051,13 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
                            const StqPromptScratch& sc, cudaStream_t st) {
     const int K = (int) gate.K;
     if (norm_w) {
-        bk::launch_pdl(stq_prompt_norm_mxfp8_in_kernel, dim3((unsigned) M), dim3(kNormMxThreads), 0, st,
-                       static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, a_codes, a_scales, K, M);
+        if (basalt::kernels::stq_prompt_fast_norm2() > 0) {
+            bk::launch_pdl(stq_prompt_norm_mxfp8_in_fast_kernel, dim3((unsigned) M), dim3(kNormMxThreads), 0, st,
+                           static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, a_codes, a_scales, K, M);
+        } else {
+            bk::launch_pdl(stq_prompt_norm_mxfp8_in_kernel, dim3((unsigned) M), dim3(kNormMxThreads), 0, st,
+                           static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, a_codes, a_scales, K, M);
+        }
         check_cuda_mx("stq_prompt_norm_mxfp8_in");
     } else {
         bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (2 * (K / kHad)), (unsigned) M), dim3(kHad), 0, st,
@@ -925,7 +1067,16 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
     // Strips hold both matrices whenever the pool fits 128 rows of two, so an untied mixed-rate pack
     // dequantizes gate and up into the two halves of one strip and runs a single fused n_mat = 2 GEMM.
     // Only a pool that cannot fit a 128-row strip of two matrices falls back to one matrix per strip.
-    const int strip_cap = sc.gu_strip_rows > 0 ? sc.gu_strip_rows : StqPromptScratch::kStripRows;
+    const int F = (int) gate.rows;
+    const int base_cap = sc.gu_strip_rows > 0 ? sc.gu_strip_rows : StqPromptScratch::kStripRows;
+    const int short_mode = basalt::kernels::stq_prompt_short_strip();
+    const int tm_min = short_mode >= 2 ? 256 : kTmMinRows;
+    int strip_cap = base_cap;
+    if (short_mode >= 1 && M <= tm_min && M > 0 && sc.max_rows > M) {
+        const int64_t u_cap = ((int64_t) sc.max_rows * (int64_t) base_cap) / (int64_t) M;
+        const int u_aligned = (int) std::min<int64_t>((int64_t) F, (u_cap / 128) * 128);
+        if (u_aligned > strip_cap) strip_cap = u_aligned;
+    }
     int n_mat = 2;
     int strip_max = max_strip_rows_for(w_pool_bytes, K, 2, strip_cap);
     if (strip_max < 128) {
@@ -933,9 +1084,9 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
         strip_max = max_strip_rows_for(w_pool_bytes, K, 1, strip_cap);
     }
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
+    if (short_mode >= 1 && M <= tm_min) strip_max = balance_short_strip(F, strip_max);
     const bool fused = gate.rate_n == up.rate_n;
     const bool u_bf16 = basalt::kernels::stq_prompt_ugu_bf16();
-    const int F = (int) gate.rows;
     const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
     uint8_t* w_codes = w_pool;
     uint8_t* w_scales = w_pool + codes_max;

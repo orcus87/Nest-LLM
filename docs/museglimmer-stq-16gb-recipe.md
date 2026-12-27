@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B (`STQ-3.50bpw-Attn4.00`) on a Single 16 GB RTX 5080
 
-**Status:** Qualified and promoted on Windows 11 (`basalt v0.11.0`, Round 2C, branch `museglimmer-stq-16gb`) on a single **NVIDIA GeForce RTX 5080 (16 GB GDDR7, 360 W stock, PCIe 4.0 x16 riser)** + **Ryzen 9 9950X3D** + **64 GB DDR5-6000**.
+**Status:** Qualified and promoted on Windows 11 (`basalt v0.11.0`, Round 3, branch `museglimmer-stq-16gb`) on a single **NVIDIA GeForce RTX 5080 (16 GB GDDR7, 360 W stock, PCIe 4.0 x16 riser)** + **Ryzen 9 9950X3D** + **64 GB DDR5-6000**.
 
 > **Quantization Specification:** Full math, bit-packing, 16×64 tiled kernel design, and porting playbook for **NVFP-Dual** (`NVFP3-DUAL` & `NVFP2.5-DUAL`) live in [`docs/nvfp-dual-quantization.md`](nvfp-dual-quantization.md).
 
@@ -8,7 +8,7 @@
 
 Stock `basalt` cannot start `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` with `--spec 16` DFlash 2 on a 16 GB RTX 5080 (`largest_context: 0` across all KV formats — fails to allocate even 1K context).
 
-Across two Nsight-driven optimization passes in `src/models/museglimmer/` and `src/kernels/cuda/`, we freed **1,177–1,256 MiB of VRAM**, recovered and surpassed `--spec 0` prefill speed, pushed decode to **194.0 conv / 1,023.8 struct / 137.9 prose tok/s** (and **1,001.3 struct at full 262K!**), and kept **0.000000 KLD delta** and **4/4 (1,024 / 1,024 tokens) 100% bitwise greedy parity** against `--spec 0`:
+Across three Nsight-driven optimization passes in `src/models/museglimmer/` and `src/kernels/cuda/`, we freed **1,177–1,256 MiB of VRAM**, pushed prefill to **4,409–4,412 tok/s (`pp16k`) / 3,704–3,706 tok/s (`pp64k`)** (and **4,430 / 3,719** with opt-in BF16 `u_gu`), pushed decode to **194.0 conv / 1,023.8 struct / 137.9 prose tok/s** (and **192.4 / 1,002.7 / 136.7** at full 262K!), and kept **0.000000 KLD delta** and **4/4 (1,024 / 1,024 tokens) 100% bitwise greedy parity** against `--spec 0`:
 
 1. **Host-mapped exact BF16 DFlash 2 selector codebooks + SMEM-cached `uint4` bursts + single GPU slab (`-240 MiB` VRAM, `9.7×` faster selector scoring):** `dflash.selector.pred` and `dflash.selector.succ` (`197.3 MiB`) live in pinned zero-copy host RAM while all remaining GPU drafter weights pack into one contiguous slab (`-43 MiB`). In Round 2, `candidate_pairs_tree_smem_kernel` (`BASALT_CAND_SMEM=1`) cooperatively caches each position's `<= 16` unique `pred` and `succ` rows once into shared memory via coalesced `uint4` PCIe bursts instead of re-reading them `16×` per step, slashing exclusive selector time from `442.8 us` -> `45.5 us` (`9.74×` faster, 100% bit-identical drafts).
 2. **Load-time Blackwell NVFP-Dual (`NVFP2.5-DUAL` / `NVFP3-DUAL`) DFlash 2 compression + 16×64 tiled register-pipelined kernels (`BASALT_MUSEGLIMMER_DFLASH_QUANT=nvfp25_mix`, `-590 MiB` more -> `-830 MiB` drafter weights):**
@@ -19,7 +19,8 @@ Across two Nsight-driven optimization passes in `src/models/museglimmer/` and `s
 3. **Solo DFlash 2 CUDA Graph capture (`BASALT_MUSEGLIMMER_DFLASH_GRAPH=1`):** Captures the entire solo DFlash 2 tree draft pass using device-side `pos_dev = d.bpos` (`+1.1%` decode, zero WDDM launch overhead).
 4. **Single-card `PromptPath` aliasing + `dacc_` trim + dead-chunk skip + STQ prefill wave/static-rate optimization (`-187 MiB` workspace + `-160 MiB` solo slack, `+2%` prefill above `--spec 0`):**
    - Aliases `wb_` (`84.5 MiB`) + `dact_` (`52.0 MiB`) onto dead `qp_+qg_+att_` (keeping `vision_room = 0 MiB`), trims `dacc_` to `2112` rows (`-50.4 MiB`), and skips dead non-tail `drafter_tap`/`draft_commit`.
-   - Round 2 added missing compile-time **`StaticDqPolicy<58, 62>`** (eliminating `DynDqPolicy` fallback on 31 tensors in `STQ-3.50bpw`), **register-packed `quant128_mxfp8`**, **wave-exact `BASALT_STQ_GU_STRIP=3328`** (`6 × 3328 = 19,968`, hitting the exact 60-wave floor on 84 SMs: `+112 tok/s` pp16k / `+100 tok/s` pp64k, 100% bit-identical), optional **`BASALT_MUSEGLIMMER_PROMPT_CHUNK=2048`** (`1.04M` max int8 context / `2×–4×` more VRAM-resident 262K global KV layers), and optional **`BASALT_STQ_UGU_BF16=1`** (`4,397` pp16k / `3,705` pp64k, `-52 MiB` VRAM, **lower BF16 KLD `0.036081`**, `776K` max int8).
+   - Round 2 added missing compile-time **`StaticDqPolicy<58, 62>`** (eliminating `DynDqPolicy` fallback on 31 tensors in `STQ-3.50bpw`), **register-packed `quant128_mxfp8`**, **wave-exact `BASALT_STQ_GU_STRIP=3328`** (`6 × 3328 = 19,968`, hitting the exact 60-wave floor on 84 SMs: `+112 tok/s` pp16k / `+100 tok/s` pp64k, 100% bit-identical), optional **`BASALT_MUSEGLIMMER_PROMPT_CHUNK=2048`** (`1.04M` max int8 context / `2×–4×` more VRAM-resident 262K global KV layers), and optional **`BASALT_STQ_UGU_BF16=1`** (`-52 MiB` VRAM, **lower BF16 KLD `0.036081`**, `776K` max int8).
+   - Round 3 added **independent 128-thread named-barrier `stq_prompt_norm_mxfp8_in_fast_kernel`** (`bar.sync grp+1, 128` + register warp-shuffle 4-byte E4M3 packing + early idle-group exit, dropping fused norm+FWHT+quant from `136.2 ms -> 115.7 ms`, `-15.1%`, 100% bit-exact) and **balanced uncapped short-chunk strips** (`balance_short_strip` for `M <= 512`, collapsing `M=162` tail-chunk `stq_mxfp8_gemm_kernel` launches from `988 -> 208` and cutting `99.9 ms -> 62.9 ms`, `-37%`), lifting 262K `pp16384` to **4,409–4,412** (`+35–50 tok/s`) and `pp65536` to **3,704–3,706** (`+16–27 tok/s`), and **4,430 / 3,719** with `BASALT_STQ_UGU_BF16=1`.
 5. **64-row STQ lookup verification (`BASALT_MUSEGLIMMER_VERIFY_ROWS=64`):** Unlocks full 64-row greedy/suffix verification on STQ packs, breaking **1,023.8 tok/s** pure-VRAM and **1,001.3 tok/s** at 262K structured decode.
 
 ## Verified Benchmarks (Single RTX 5080 16 GB, Stock 360 W, Windows 11 Desktop)
@@ -37,7 +38,19 @@ All numbers measured on `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` (`15.
 | Round 1 (`nvfp25_mix`, `verify=64`, `--kv int8 --kv-resident auto`) | 262K (`262,144`) | 4,277 | 3,597 | 182.8 | 978.0 | 129.8 | 20.6 / 95.2 / 12.7 |
 | **Round 2C (`+tiled NVFP-Dual +SMEM cand +strip=3328`, pure VRAM)** | **72K (`73,728`)** | **4,360** | **3,680** | **194.0** | **1,023.8** | **137.9** | **20.6 / 95.2 / 12.7** |
 | **Round 2C (`+tiled NVFP-Dual +SMEM cand +strip=3328`, 262K auto)** | **262K (`262,144`)** | **4,359** | **3,677** | **192.3** | **1,001.3** | **136.6** | **20.6 / 95.2 / 12.7** |
-| **Round 2C + opt-in `BASALT_STQ_UGU_BF16=1` (`-52 MiB`, KLD `0.03608`)** | **72K / 262K** | **4,397 / 4,382** | **3,705 / 3,692** | 184.4* | **1,030.9 / 1,005.6** | **139.8 / 138.3** | *diff seed1 sample |
+| **Round 3 (`+bar.sync norm +balanced short strips`, 262K auto)** | **262K (`262,144`)** | **4,409** | **3,704** | **192.3** | **1,001.8** | **136.5** | **20.6 / 95.2 / 12.7** |
+| **Round 3 + opt-in `BASALT_STQ_UGU_BF16=1` (`-52 MiB`, KLD `0.03608`)** | **262K (`262,144`)** | **4,430** | **3,719** | 182.2* | **1,006.4** | **138.2** | *diff seed1 sample |
+
+### Hardware Ceiling & Decode Plateau Verdict (Round 3 Nsight Audit)
+
+PDL-adjusted exclusive/shared GPU timeline analysis (`nsys --cuda-graph-trace=node`) confirms single-stream decode has reached the RTX 5080 GDDR7 physical bandwidth plateau (~880 GB/s real device-copy ceiling):
+
+- **Target STQ `ws16` (`65.4%` of GPU wall time):** `gate+up` runs at **`835 GB/s` (95% of real GDDR7 ceiling)**, `ffn_down + attn_o` at **`827 GB/s` (94%)**, `attn_qgkv` at **`760 GB/s` (86%)**.
+- **Target + Drafter LM head `wgemm` (`7.9%`):** **`886 GB/s` (98% of real GDDR7 ceiling)**.
+- **Three consecutive Round 3 decode levers tested and rejected (cleanly reverted):**
+  1. `stq_dense_ws16_b16` / `ws32_b16` (16-row CTAs for 84-SM balance on 208/272-CTA grids): `192.1 -> 191.9 / 190.9 tok/s` (`-0.1%` to `-0.7%`; 40 SMs already saturate GDDR7 during tail waves, and splitting 32-row contiguous `pair_tiles` bursts regressed `attn_qgkv` by `+4.5 us/layer`).
+  2. `nvfp3_dual` K-block-major coalesced `Q8_1` + `NW=8` on `gx <= 416`: `191.5 -> 188.8 tok/s` (`-1.4%`; extra inner-loop branches and scattered writes outweighed L1 coalescing).
+  3. `nvfp3_dual` hardware `cvt.rn.f16x2.e4m3x2` + 2-step bit-spread unpack + PDL overlap (`-56` to `-80` SASS ops/tile): `192.4 / 192.5 -> 192.4 / 192.2 tok/s` (`±0.1%`, inside noise since drafter GEMMs are only `8.4%` of total decode).
 
 ### Real Filled-Context Depth Curve (Live `262K` Server, `--kv int8 --kv-resident auto`, PCIe 4.0 x16 Riser)
 
@@ -62,8 +75,8 @@ Measured end-to-end over HTTP (`/v1/chat/completions`, `reasoning_effort=low`, `
 
 ## Qualification & Quality Verification
 
-1. **100% Bitwise Greedy Parity (`--spec 0` vs `--spec 16 nvfp25_mix + verify=64 + graph=1`):**
-   - **4/4 prompts (1,024 / 1,024 tokens) 100% bit-for-bit identical** (coding, math, JSON, prose), running **2.91×–4.52× faster** (`294.8 tok/s` math, `221.1 tok/s` JSON, `189.8 tok/s` prose).
+1. **100% Bitwise Greedy Parity (`--spec 0` vs `--spec 16 nvfp25_mix + verify=64 + graph=1`, verified on Round 3):**
+   - **4/4 prompts (1,024 / 1,024 tokens) 100% bit-for-bit identical** (coding, math, JSON, prose), running **2.97×–4.74× faster** (`311.7 tok/s` math, `232.7 tok/s` JSON, `195.0 tok/s` prose).
 2. **Official `basalt-quality-v2` BF16 Smoke Gate (`20,894` assistant rows, `21` convs vs `ref_glimmer15_bf16_assistant.safetensors`):**
    - `--kv int8 --spec 0` (stock): `KLD mean 0.036354`, `median 0.000970`, `Top-1 94.26%`, `PPL ratio 1.041483`.
    - `--kv int8 --spec 16` (`nvfp25_mix + verify=64 + strip=3328`, FP32 `u_gu`): **`KLD mean 0.036354`, `median 0.000970`, `Top-1 94.26%`, `PPL ratio 1.041483`** (**0.000000 delta** — far cleaner than Meta's official NVFP4 `0.0493` / `93.09%`!).
