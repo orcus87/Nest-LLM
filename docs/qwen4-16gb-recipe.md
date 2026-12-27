@@ -8,8 +8,8 @@ throughput tier alongside the [Mistral 5 Nano Heretic EXL3 recipe](mistral5-exl3
 Full evidence logs and detailed methodology live in the dedicated recipe repository:
 [ouroborosofficial/qwen4-35b-16gb-recipe](https://github.com/ouroborosofficial/qwen4-35b-16gb-recipe).
 
-Validated 2026-12-26 on: RTX 5080 (16 GB, PCIe 4.0 x16 via riser, 28.9 GB/s H2D), Ryzen 9 9950X3D,
-62 GiB DDR5-6000, Windows 11, Basalt `v0.11.0+` (`4a377292bb`).
+Validated 2026-12-27 on: RTX 5080 (16 GB, PCIe 4.0 x16 via riser, 28.9 GB/s H2D), Ryzen 9 9950X3D,
+62 GiB DDR5-6000, Windows 11, Basalt `v0.11.0+` (`5c6c436f0`, branch `mistral5-v011-exl3-nvfp4`).
 
 ## Numbers first (v0.10.0 → v0.11.0+ optimized)
 
@@ -40,6 +40,23 @@ Validated 2026-12-26 on: RTX 5080 (16 GB, PCIe 4.0 x16 via riser, 28.9 GB/s H2D)
 4. **Stay on GPTQ-NVFP4 over `STQ-3.000bpw-16GB`:** `STQ-3.000bpw-16GB` fits 100% in 16 GB VRAM
    but raises KLD to `0.1117` (~2.4× GPTQ-NVFP4's `0.0467`), drops top-1 to `91.95%`, is not
    abliterated, and loses native Blackwell FP4 tensor-core decode.
+5. **Keep `dense_i8` untouched; optional 100%-lossless `DFlash2` drafter compression:** On this pack,
+   `dense_i8` (`1,355 MiB`) is Basalt's intentional per-channel `int8` dense trunk (not a dynamic
+   GGUF) and stays untouched for full target fidelity. Setting `BASALT_QWEN4_DFLASH2_QUANT=nvfp3`
+   (or `nvfp4`) compresses *only* the 36 `Q8_0` matrices inside the `DFlash2` drafter at load time —
+   **100% lossless on target outputs** — freeing VRAM for extra GPU experts and elastic KV cells:
+
+   | `BASALT_QWEN4_DFLASH2_QUANT` *(graphed, `vram-reserve-mib: 1152`)* | Drafter Weights | VRAM Freed | GPU Experts | Hit% | Draft Acc% | Solo Conv | Struct | Greedy | 4-Way Agg |
+   |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+   | `off` *(default `Q8_0`, ctrl mean)* | 281.3 MiB | — | 6,509 | 94.7% | 58.0% | 273.8 | 393.3 | 493.5 | **524.0** |
+   | `nvfp4` *(native `NVFP4_PLANES`, 4.5 bpw)* | 158.8 MiB | 122.5 MiB | 6,581 (+72) | 95.1% | 57.4% | 282.8 | **402.4** | 449.1 | 514.4 |
+   | `nvfp3` *(fused `NVFP3-DUAL`, 3.5 bpw)* | **128.2 MiB** | **153.1 MiB** | **6,595 (+86)** | **95.5%** | **58.7%** | **298.4** *(+8.9%)* | 396.5 | 488.2 | 492.5 |
+
+   *Recommendation:* Keep `BASALT_QWEN4_DFLASH2_QUANT` unset (`Q8_0` default) if you run heavy
+   4–8-way multi-agent concurrency (where `q8mma` tiles win at `T=32`); enable `nvfp3` if you want
+   extra solo `conv` speed (`+8.9%`), `+86` GPU experts, and `+33K` extra elastic KV cells with zero
+   acceptance loss (`58.7%` vs `58.0%`). On Windows WDDM, adding `"vram-reserve-mib": 1152` keeps
+   enough free VRAM (`>= 450 MiB` at capture) for all 16 `DFlash2` batch draft CUDA graphs.
 
 ## Using it
 
