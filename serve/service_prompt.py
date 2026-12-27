@@ -44,7 +44,7 @@ def _load_local_system_prompt(svc) -> str:
         text = (os.environ.get("BASALT_SYSTEM_PROMPT") or "").strip()
     if not text:
         return ""
-    model = (getattr(svc, "name", None) or getattr(getattr(svc, "engine", None), "model_name", None) or "local-basalt")
+    model = (getattr(svc, "model", None) or getattr(svc, "name", None) or getattr(getattr(svc, "engine", None), "model_name", None) or "local-basalt")
     try:
         return text.replace("{model}", str(model)).replace("{pid}", str(os.getpid()))
     except Exception:
