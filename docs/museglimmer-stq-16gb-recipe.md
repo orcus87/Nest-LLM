@@ -35,6 +35,17 @@ All numbers measured on `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` (`15.
 | **Ours (`nvfp25_mix`, `verify=64`, `--kv int8` pure VRAM)** | **64K (`65,742`)** | **4,288** | **3,610** | **184.4** | **1,003.5** | **131.0** | **20.6 / 95.2 / 12.7** |
 | **Ours (`nvfp25_mix`, `verify=64`, `--kv int8 --kv-resident auto`)** | **262K (`262,144`)** | **4,277** | **3,597** | **182.8** | **978.0** | **129.8** | **20.6 / 95.2 / 12.7** |
 
+### Real Filled-Context Depth Curve (Live `262K` Server, `--kv int8 --kv-resident auto`, PCIe 4.0 x16 Riser)
+
+Measured end-to-end over HTTP (`/v1/chat/completions`, `reasoning_effort=low`, `temp=0`, 320-token technical summary + mid-context secret needle recall):
+
+| Filled Context | Exact Prompt Tokens | Wall Prefill | Wall Decode | Needle Recall |
+|---|---:|---:|---:|:---:|
+| ~16K | 16,587 | 3,989 tok/s (4.16 s) | **138.0 tok/s** | PASS |
+| ~60K | 59,788 | 3,680 tok/s (16.25 s) | **105.8 tok/s** | PASS |
+| ~120K | 119,188 | 3,006 tok/s (39.65 s) | **92.5 tok/s** | PASS |
+| ~190K | 189,388 | 2,483 tok/s (76.26 s) | **61.6 tok/s** | PASS |
+
 ### DFlash Compression & Tree Ablation (64K `int8`, `verify=64`)
 
 | Experiment | Drafter Weight Delta | `tg conv` | `tg struct` | `tg prose` | Notes |
