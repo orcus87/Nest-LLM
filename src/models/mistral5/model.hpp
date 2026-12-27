@@ -13,6 +13,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/kernels/nvfp3_dual.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
@@ -40,11 +41,16 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) [rows][K] on the card, or an NVFP3-DUAL (3.5 bpw) matrix quantized at load time.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    bool nvfp3 = false;
+    const uint8_t* nv3_base = nullptr;
+    const uint8_t* nv3_hi = nullptr;
+    const uint8_t* nv3_sc = nullptr;
+    float nv3_gscale = 1.0f;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -95,6 +101,7 @@ struct MtpWeights {
 inline constexpr const char* kNoAdapters = "--adapter: this model's --gpu-mode tensor takes no adapter";
 
 struct Sizing;
+class Dflash2Drafter;
 class TierExperts;
 class PromptPath;
 class TpPromptPath;
@@ -124,6 +131,7 @@ public:
     // `rank`: the card of a --gpu-mode tensor pair (0 the main card); one card and peer use rank 0 only.
     const std::vector<BlockWeights>& blocks(int rank = 0) const { return blocks_[rank]; }
     const MtpWeights* mtp(int rank = 0) const { return mtp_ ? &mtp_w_[rank] : nullptr; }
+    Dflash2Drafter* dflash2() const { return df2_.get(); }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head(int rank = 0) const { return head_[rank]; }
@@ -284,12 +292,19 @@ private:
     std::vector<BlockWeights> blocks_[2];
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
+    std::unique_ptr<Dflash2Drafter> df2_;
     bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;
     uint64_t dense_arena_bytes_ = 0;
     uint64_t dense_at_ = 0;
+    Nvfp3Mode nv3_mode_ = Nvfp3Mode::Off;
+    std::vector<uint8_t> nv3_stage_h_;
+    uint8_t* nv3_stage_d_ = nullptr;
+    size_t nv3_stage_cap_ = 0;
+    int nv3_count_ = 0;
+    uint64_t nv3_saved_bytes_ = 0;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_[2];

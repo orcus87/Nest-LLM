@@ -3,6 +3,7 @@
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
 
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -79,8 +80,8 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
-    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
-    if (req.sessions <= 1 && drafts == kMaxDrafts &&
+    // A single slot drafting >= kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
+    if (req.sessions <= 1 && drafts >= kMaxDrafts &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
          req.gpus.mode == program::GpuMode::Peer))
         return kSoloRows;
@@ -197,6 +198,7 @@ Mistral5Model::~Mistral5Model() {
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
     batch_[0].reset();
     prompt_.reset();
+    df2_.reset();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
         if (e) cudaEventDestroy(e);
     if (side_[0]) cudaStreamDestroy(side_[0]);
@@ -366,6 +368,43 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
+    if (nvfp3_want_tensor(name, nv3_mode_)) {
+        const uint64_t nb3 = nvfp3_dual_bytes(rows, K);
+        void* p = dense_buf(nb3);
+        if (!p) {
+            err = "out of device memory loading NVFP3-DUAL " + name;
+            return false;
+        }
+        if (t->bytes > nv3_stage_cap_) {
+            if (nv3_stage_d_) { cudaFree(nv3_stage_d_); nv3_stage_d_ = nullptr; }
+            nv3_stage_cap_ = (size_t) t->bytes;
+            nv3_stage_h_.resize(nv3_stage_cap_);
+            if (cudaMalloc(&nv3_stage_d_, nv3_stage_cap_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "out of device memory allocating NVFP3 staging buffer";
+                return false;
+            }
+        }
+        if (!platform::pread_all(fd_, nv3_stage_h_.data(), (size_t) t->bytes, t->offset)) {
+            err = "failed reading MXFP8 tensor for NVFP3-DUAL: " + name;
+            return false;
+        }
+        if (cudaMemcpy(nv3_stage_d_, nv3_stage_h_.data(), (size_t) t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cudaMemcpy failed for NVFP3-DUAL: " + name;
+            return false;
+        }
+        float gscale = 1.0f;
+        if (!nvfp3_dual_from_mxfp8(nv3_stage_d_, rows, K, static_cast<uint8_t*>(p), &gscale, nullptr)) {
+            err = "nvfp3_dual_from_mxfp8 failed for " + name;
+            return false;
+        }
+        const Nvfp3Planes pl = nvfp3_dual_split(static_cast<uint8_t*>(p), rows, K);
+        m = {nullptr, rows, K, false, true, pl.base, pl.hi, pl.sc, gscale};
+        weight_bytes_ += nb3;
+        ++nv3_count_;
+        nv3_saved_bytes_ += (t->bytes > nb3 ? (t->bytes - nb3) : 0);
+        return true;
+    }
     void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
@@ -452,9 +491,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     flags_ = req;
-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
-    // (idea from #3131 by Amekn)
-    if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
+    const std::string df2_path = (req.spec >= 2 && req.gpus.mode == program::GpuMode::One && req.sessions <= 1)
+                                     ? dflash2_path_from_env()
+                                     : std::string();
+    const bool want_df2 = !df2_path.empty();
+    const bool want_mtp = !want_df2 && pack_.geo.mtp_layers > 0 && req.spec >= 2;
+    // the MTP block's experts are the pack's last layer: without MTP nothing reads them, so the tier leaves them out
+    // (idea from #3131 by Amekn) — freeing ~245 GPU EXL3 expert slots for the target layers when DFlash2 replaces MTP!
+    if (!want_mtp) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : req.kv == "nvfp4" ? KvFmt::Nvfp4 : KvFmt::Fp8;
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
@@ -502,8 +546,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         reads.add(it);
     }
     // Pack all dense weights into one 256-byte-aligned arena to avoid per-tensor 2 MiB CUDA allocation rounding.
+    nv3_mode_ = nvfp3_mode_from_env();
+    nv3_count_ = 0;
+    nv3_saved_bytes_ = 0;
+    if (nv3_mode_ != Nvfp3Mode::Off) {
+        if (!nvfp3_dual_selftest(err)) return fail("NVFP3-DUAL selftest failed: " + err);
+    }
     {
-        const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
         std::string missing;
         dense_arena_bytes_ = dense_weight_bytes(pack_, want_mtp, missing);
         if (!missing.empty()) return fail(missing + " is missing");
@@ -550,8 +599,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return fail(err);
         }
     }
-    // the MTP block: drafts with --spec 2 or more
-    if (g.mtp_layers > 0 && req.spec >= 2) {
+    // the MTP block: drafts with --spec 2 or more (skipped when external NVFP3-DUAL DFlash2 replaces MTP)
+    if (want_mtp) {
         MtpWeights& m = mtp_w_[0];
         const std::string b = "mtp.";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
@@ -582,6 +631,26 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             if (el.blob_bytes < trellis + 4 * (uint64_t) (g.n_latent + g.n_ff_exp))
                 return fail("experts.layout: a blob is too small for an EXL3 [up | down] expert of the geometry");
         }
+    }
+
+    // Free temporary NVFP3-DUAL load-time staging BEFORE querying free VRAM for ExpertTier!
+    if (nv3_stage_d_) {
+        cudaDeviceSynchronize();
+        cudaFree(nv3_stage_d_);
+        nv3_stage_d_ = nullptr;
+        nv3_stage_cap_ = 0;
+        std::vector<uint8_t>().swap(nv3_stage_h_);
+    }
+    if (nv3_count_ > 0) {
+        basalt::log::info("basalt mistral5", "NVFP3-DUAL (mode=%d): quantized %d dense MXFP8 matrices -> 3.5 bpw, saved %.2f GiB (%.0f MiB) VRAM for extra GPU experts!",
+                          (int) nv3_mode_, nv3_count_, (double) nv3_saved_bytes_ / (double) kGiB, (double) nv3_saved_bytes_ / (double) kMiB);
+    }
+
+    if (want_df2) {
+        df2_ = std::make_unique<Dflash2Drafter>();
+        if (!df2_->load(df2_path, err)) return fail(err);
+        drafts_ = std::min(req.spec - 1, Dflash2Drafter::kMaxDrafts);
+        weight_bytes_ += df2_->vram_bytes();
     }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
@@ -643,7 +712,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       kernels::cpu::exl3_supported(g.ex_gu_type) ? "EXL3" : "MXFP4", (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_name(kv_), mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_name(kv_),
+                      df2_ ? (", DFlash2 NVFP3-DUAL drafts " + std::to_string(drafts_)).c_str()
+                           : (mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : ""));
     return {};
 }
 
@@ -747,7 +818,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        if (!m.w || m.nvfp3 || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;

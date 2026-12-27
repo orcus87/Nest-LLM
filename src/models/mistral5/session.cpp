@@ -10,6 +10,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -518,6 +519,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        if (m_.dflash2()) m_.dflash2()->reset(stream_);
         return true;
     }
     if (win_rows_ == 0) {
@@ -557,6 +559,9 @@ bool Session::settle(int64_t pos, std::string& err) {
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     }
     gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    if (m_.dflash2()) {
+        if (!m_.dflash2()->commit_window(n, win_pos_, stream_, err)) return false;
+    }
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

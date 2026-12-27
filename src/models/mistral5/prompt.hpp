@@ -194,6 +194,7 @@ private:
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
+    uint8_t* nv3_mx8_tmp_ = nullptr;                 // borrowed 40 MiB MXFP8 chunk buffer for NVFP3-DUAL prefill (0 B during decode)
     ExpertBufs eb_;
     // the EXL3 layers' routed experts run the grouped kernel using eb_.bounds/tok/dst from moe_sort:
     // exl3_ng_ holds the constant n_expert (512) on device and exl3_scr_ holds one slice's activation scratch

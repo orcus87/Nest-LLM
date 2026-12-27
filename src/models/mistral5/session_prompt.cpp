@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -86,6 +87,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             drain.queued = true;
         };
         prompt_->set_kv_pass(pos0 + rows);
+        if (Dflash2Drafter* df = m_.dflash2())
+            df->set_prompt_keep_from(std::max<int64_t>(0, pos0 + rows - Dflash2Drafter::kCap));
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
             body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
@@ -125,6 +128,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                if (Dflash2Drafter* df = m_.dflash2())
+                    df->capture_prompt_tap(w.hn, w.io + w.R, n, 4, stream_);
             }
             if (!m_.mtp()) continue;
             std::vector<int32_t> next((size_t) n);
@@ -138,6 +143,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             mtp_next_ = p0 + n - 1;
         }
         prompt_->use(0);
+        if (Dflash2Drafter* df = m_.dflash2()) {
+            if (!df->commit_prompt_tail(pos0, rows, stream_, err)) return false;
+        }
     } catch (const std::exception& e) {
         prompt_->hold(false);
         err = e.what();

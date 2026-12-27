@@ -2,6 +2,7 @@
 // pack's table, the draft head, the sizes the start keeps free beside the expert tier (size_start, tier_reserve: the same
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
+#include "models/mistral5/kernels/nvfp3_dual.hpp"
 #include "models/mistral5/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -41,13 +42,18 @@ struct Dense {
     const Pack& pk;
     uint64_t bytes = 0;
     std::string missing;
+    Nvfp3Mode nv3_mode = nvfp3_mode_from_env();
     void add(const std::string& name) {
         const TensorRef* t = pk.find(name);
         if (!t) {
             if (missing.empty()) missing = name;
             return;
         }
-        bytes += (t->bytes + 255) & ~uint64_t(255);
+        uint64_t nb = t->bytes;
+        if (t->type == 46 && nvfp3_want_tensor(name, nv3_mode) && t->shape.size() == 2) {
+            nb = nvfp3_dual_bytes((int64_t) t->shape[1], (int64_t) t->shape[0]);
+        }
+        bytes += (nb + 255) & ~uint64_t(255);
     }
     void ports(const std::string& b, const char* port) {
         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
@@ -367,9 +373,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         g.adapter_rank = std::max(1, adapters.rank);
     }
-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
-    const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
-    const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
+    // the MTP block's experts are the pack's last layer: without MTP nothing reads them (plan())
+    const bool want_df2 = req.spec >= 2 && req.gpus.mode == program::GpuMode::One && req.sessions <= 1 &&
+                          !dflash2_path_from_env().empty();
+    const bool mtp = !want_df2 && g.mtp_layers > 0 && req.spec >= 2;
+    const int drafts = want_df2 ? std::min(req.spec - 1, 15) : (mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0);
     std::vector<ExpertLayer> experts = read.pack.experts;
     if (!mtp) experts.resize((size_t) g.n_moe);
     const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : ask.kv == "nvfp4" ? KvFmt::Nvfp4 : KvFmt::Fp8;

@@ -32,6 +32,7 @@ namespace mx = basalt::prefill::mxfp8;
 namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
+constexpr uint64_t kNv3Mx8Bytes = 40ull << 20;   // fits every dense MXFP8 tensor in 1 shot except gdp_in (2 halves of 29.2 MB)
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
@@ -196,6 +197,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
         sum += 256 + kernels::native_expert_scratch_bytes(expert_layout_for(g), entries);
     }
     sum += kBlasWorkspace;
+    if (nvfp3_mode_from_env() != Nvfp3Mode::Off) sum += kNv3Mx8Bytes;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -280,6 +282,7 @@ cudaError_t PromptPath::alloc_all() {
         }
     }
     blas_ws_ = a(kBlasWorkspace);
+    nv3_mx8_tmp_ = (nvfp3_mode_from_env() != Nvfp3Mode::Off) ? (uint8_t*) a(kNv3Mx8Bytes) : nullptr;
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -298,6 +301,7 @@ void PromptPath::free_all() {
     bufs_.left = 0;
     staging_ = nullptr;
     stage_n_ = 0;
+    nv3_mx8_tmp_ = nullptr;
     if (kv_stage_) {
         cudaFree(kv_stage_);
         kv_stage_ = nullptr;
@@ -804,6 +808,29 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
 }
 
 void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
+    if (m.nvfp3) {
+        if (!nv3_mx8_tmp_) throw std::runtime_error("mistral5 prompt: nv3_mx8_tmp_ not allocated");
+        const int64_t row_b = (m.K / 128) * 132;
+        int64_t max_r = (int64_t) (kNv3Mx8Bytes / (uint64_t) row_b);
+        max_r = (max_r / 128) * 128;
+        if (max_r <= 0) throw std::runtime_error("mistral5 prompt: NVFP3 dequant chunk too small");
+        for (int64_t r0 = 0; r0 < m.rows; r0 += max_r) {
+            const int64_t nr = std::min(max_r, m.rows - r0);
+            nvfp3_dual_to_mxfp8(m.nv3_base, m.nv3_hi, m.nv3_sc, m.nv3_gscale, r0, nr, m.K, nv3_mx8_tmp_, st);
+            const mx::DenseOut d{nv3_mx8_tmp_, nr, y + r0, m.rows};
+            if (mx::dense_fits(m.K, &d, 1)) {
+                mx::dense(&d, 1, m.K, planes, rows, false, st);
+            } else {
+                plan_rows(rows, st);
+                Mx8 tmp_m{nv3_mx8_tmp_, nr, m.K, false};
+                mx::Product p = one(tmp_m, planes, rows);
+                p.dst = y + r0;
+                p.ld_dst = m.rows;
+                mx::run(p, st);
+            }
+        }
+        return;
+    }
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
     if (m.paired) {
         if (!mx::dense_paired_fits(m.K, d))
@@ -823,17 +850,32 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
-    if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
-        mx::dense_relu2_mxfp8(up.w, up.rows, up.K, input_planes(), rows, m_.geo().clamp, eb_.xq_h, st);
+    const uint8_t* up_w = up.w;
+    if (up.nvfp3) {
+        if (!nv3_mx8_tmp_ || (uint64_t) up.rows * (uint64_t) (up.K / 128) * 132 > kNv3Mx8Bytes)
+            throw std::runtime_error("mistral5 prompt: NVFP3 mlp up exceeds 40 MiB dequant buffer");
+        nvfp3_dual_to_mxfp8(up.nv3_base, up.nv3_hi, up.nv3_sc, up.nv3_gscale, 0, up.rows, up.K, nv3_mx8_tmp_, st);
+        up_w = nv3_mx8_tmp_;
+    }
+    if (!up.paired && mx::dense_relu2_fits(up.K, up_w, up.rows, eb_.xq_h)) {
+        mx::dense_relu2_mxfp8(up_w, up.rows, up.K, input_planes(), rows, m_.geo().clamp, eb_.xq_h, st);
     } else {
         plan_rows(rows, st);
-        mx::Product u = one(up, input_planes(), rows);
+        Mx8 tmp_up{up_w, up.rows, up.K, false};
+        mx::Product u = one(tmp_up, input_planes(), rows);
         u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
         u.relu2_rows = rows;
         u.relu2_cap = m_.geo().clamp;
         mx::run(u, st);
     }
-    const mx::DenseOut dd{down.w, down.rows, y, down.rows};
+    const uint8_t* dn_w = down.w;
+    if (down.nvfp3) {
+        if (!nv3_mx8_tmp_ || (uint64_t) down.rows * (uint64_t) (down.K / 128) * 132 > kNv3Mx8Bytes)
+            throw std::runtime_error("mistral5 prompt: NVFP3 mlp down exceeds 40 MiB dequant buffer");
+        nvfp3_dual_to_mxfp8(down.nv3_base, down.nv3_hi, down.nv3_sc, down.nv3_gscale, 0, down.rows, down.K, nv3_mx8_tmp_, st);
+        dn_w = nv3_mx8_tmp_;
+    }
+    const mx::DenseOut dd{dn_w, down.rows, y, down.rows};
     if (down.paired) {
         if (!mx::dense_paired_fits(down.K, dd))
             throw std::runtime_error("mistral5 prompt: paired MXFP8 down weight did not fit dense_paired");
@@ -845,7 +887,8 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
         return;
     }
     plan_rows(rows, st);
-    mx::Product d = one(down, eb_.xq_h, rows);
+    Mx8 tmp_dn{dn_w, down.rows, down.K, false};
+    mx::Product d = one(tmp_dn, eb_.xq_h, rows);
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);

@@ -14,6 +14,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -137,6 +138,10 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         return;
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (m.nvfp3) {
+        nvfp3_dual_mmvq(m.nv3_base, m.nv3_hi, m.nv3_sc, m.nv3_gscale, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
                                               (size_t) w.score_cap * sizeof(float), stream_))
         return;
@@ -548,7 +553,7 @@ void Session::glu(Work& w, float* h, int64_t n) {
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
     const bool apart = touched(w, At::Up) || touched(w, At::Down);   // the fused call shows no hidden row
-    if (!apart && !up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
+    if (!apart && !up.paired && !up.nvfp3 && !down.nvfp3 && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
         if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);
@@ -680,6 +685,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else {
             step(attn, {}, 1);
         }
+        if (Dflash2Drafter* df = m_.dflash2(); df && b.b.kind == Kind::Sdsa) {
+            const int slot = b.b.layer == 5 ? 0 : b.b.layer == 21 ? 1 : b.b.layer == 39 ? 2 : b.b.layer == 57 ? 3 : -1;
+            if (slot >= 0) {
+                if (window && segs_.empty()) df->capture_window_tap(w.xa, rows, slot, stream_);
+                else if (!window) df->capture_prompt_tap(w.xa, pos, rows, slot, stream_);
+            }
+        }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
@@ -702,6 +714,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    if (Dflash2Drafter* df = m_.dflash2()) {
+        if (window && segs_.empty()) df->capture_window_tap(hn, rows, 4, stream_);
+        else if (!window) df->capture_prompt_tap(hn, pos, rows, 4, stream_);
+    }
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);

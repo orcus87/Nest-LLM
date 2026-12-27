@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -303,6 +304,17 @@ void Session::draft_chain(int n, int64_t keys) {
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
+    if (Dflash2Drafter* df = m_.dflash2()) {
+        n = std::min({n, m_.drafts(), Dflash2Drafter::kMaxDrafts});
+        if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {
+            n = 0;
+            return {};
+        }
+        std::string err;
+        if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+        if (stale_ || !settle(pos, err) || !df->has_context_up_to(pos)) n = 0;
+        return {};
+    }
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
     if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
@@ -318,6 +330,14 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    if (Dflash2Drafter* df = m_.dflash2()) {
+        std::string err;
+        head_exact_ = false;
+        if (!df->draft_begin(anchor, pos, n, m_.embedding(), m_.head(), m_.vproxy(), m_.vhead_scratch(),
+                             logits_, lp_, stream_, err))
+            return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
@@ -365,6 +385,12 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (m_.tp2()) return draft_end_tp2(ids, conf, max_n, n);
     n = 0;
+    if (Dflash2Drafter* df = m_.dflash2()) {
+        std::string err;
+        if (!df->draft_end(ids, conf, max_n, n, stream_, err))
+            return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};

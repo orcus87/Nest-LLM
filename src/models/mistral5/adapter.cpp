@@ -103,7 +103,7 @@ public:
             return 2;
         }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        if (!o.spec_given) o.spec = dflash2_path_from_env().empty() ? 4 : 16;
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

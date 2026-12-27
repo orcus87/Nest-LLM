@@ -1,6 +1,7 @@
 // src/models/mistral5/session_state.cpp - a Mistral 5 session's memory from the model's KV pool (continuous.md): its cells
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/kv_ensure.hpp"
@@ -200,6 +201,7 @@ void Session::kv_trim(int64_t positions) {
     }
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    if (m_.dflash2()) m_.dflash2()->trim(positions, stream_);
     if (m_.vram_loan()) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
@@ -410,6 +412,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
+    if (m_.dflash2()) m_.dflash2()->trim(pos, stream_);
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;
