@@ -2,6 +2,8 @@
 
 **Status:** Qualified and promoted on Windows 11 (`basalt v0.11.0`, Round 3, branch `museglimmer-stq-16gb`) on a single **NVIDIA GeForce RTX 5080 (16 GB GDDR7, 360 W stock, PCIe 4.0 x16 riser)** + **Ryzen 9 9950X3D** + **64 GB DDR5-6000**.
 
+**Pack Download:** [`ouroborosofficial/Muse-Glimmer-1.5-30B-STQ-NVFP-Dual-16GB`](https://huggingface.co/ouroborosofficial/Muse-Glimmer-1.5-30B-STQ-NVFP-Dual-16GB) (base STQ-3.50bpw-Attn4.00 pack originally quantized by [`florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt`](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) from [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), paired with Ouroboros load-time **NVFP-Dual** compression & 16 GB configs).
+
 > **Quantization Specification:** Full math, bit-packing, 16×64 tiled kernel design, and porting playbook for **NVFP-Dual** (`NVFP3-DUAL` & `NVFP2.5-DUAL`) live in [`docs/nvfp-dual-quantization.md`](nvfp-dual-quantization.md).
 
 ## Summary of Breakthroughs
