@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from serve import self_aware  # noqa: E402
-from serve.service_prompt import _inject_local_system_prompt  # noqa: E402
+from serve.self_aware import inject_local_system_prompt as _inject_local_system_prompt  # noqa: E402
 
 
 class _FakeEngine:

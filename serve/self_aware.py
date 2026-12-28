@@ -315,3 +315,34 @@ def build_local_system_prompt(svc) -> str:
         parts.append(_expand_placeholders(custom, facts))
 
     return "\n\n".join(p for p in parts if p)
+
+
+def inject_local_system_prompt(messages, svc):
+    """Attach the Nest-LLM local-runtime notice once per request without mutating caller lists/dicts."""
+    extra = build_local_system_prompt(svc)
+    if not extra or not isinstance(messages, list):
+        return messages
+    marker = extra.splitlines()[0].strip()
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and (extra in c or (marker and marker in c)):
+            return messages
+        if isinstance(c, list):
+            joined = "\n".join(str(p.get("text") or "") for p in c if isinstance(p, dict))
+            if extra in joined or (marker and marker in joined):
+                return messages
+    out = list(messages)
+    if out and isinstance(out[0], dict) and out[0].get("role") in ("system", "developer"):
+        first = dict(out[0])
+        c = first.get("content")
+        if isinstance(c, str):
+            first["content"] = f"{c}\n\n{extra}" if c.strip() else extra
+        elif isinstance(c, list):
+            first["content"] = [*c, {"type": "text", "text": f"\n\n{extra}"}]
+        else:
+            first["content"] = extra
+        out[0] = first
+        return out
+    return [{"role": "system", "content": extra}, *out]
