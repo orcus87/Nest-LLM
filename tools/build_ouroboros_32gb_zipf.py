@@ -131,6 +131,29 @@ def verify_basis_compatibility(v8_path: str, v6_path: str, n_check: int = 6) -> 
     return mean_cos
 
 
+def load_basalt_prof(prof_path: str) -> list[tuple[int, int]]:
+    """Decode Basalt binary .prof file into global round-robin hottest-first (layer, expert) list."""
+    data = Path(prof_path).read_bytes()
+    ver, nl, ne, want, n_ranked = struct.unpack("<5I", data[:20])
+    pairs = np.frombuffer(data[20 : 20 + n_ranked * 4], dtype=np.uint16).reshape(n_ranked, 2)
+    # Group per layer preserving exact hottest->coldest order, then interleave round-robin across trunk layers 0..27!
+    by_layer: dict[int, list[int]] = {}
+    for l_id, e_id in pairs:
+        li, ei = int(l_id), int(e_id)
+        if li < 28:
+            by_layer.setdefault(li, []).append(ei)
+    ranked = []
+    max_len = max((len(v) for v in by_layer.values()), default=0)
+    # Slight priority for outer boundary layers within each rank band: L27, L0, L26, L1, then 2..25
+    layer_order = [27, 0, 26, 1] + list(range(2, 26))
+    for r in range(max_len):
+        for li in layer_order:
+            lst = by_layer.get(li)
+            if lst and r < len(lst):
+                ranked.append((li, lst[r]))
+    return ranked
+
+
 def build_zipf3_pack(
     v8_base_path: str,
     v6_k3_path: str,
@@ -139,6 +162,7 @@ def build_zipf3_pack(
     upgrade_mtp: bool = True,
     boundary_layers: tuple[int, ...] = (27, 0, 26, 1, 25, 2),
     hot_profile_json: str | None = None,
+    basalt_prof: str | None = None,
 ):
     mean_cos = verify_basis_compatibility(v8_base_path, v6_k3_path, n_check=6)
     if mean_cos < 0.85:
@@ -156,22 +180,13 @@ def build_zipf3_pack(
     extra_budget = max(0, budget_bytes - v8_sec_bytes)
     print(f"[plan] Target experts cap: {max_experts_gib:.2f} GiB (+{extra_budget/(1024**3):.3f} GiB upgrade budget)", flush=True)
 
-    # Priority queue of candidate experts to upgrade from K=2.0 / K=2.5 -> full K=3.0 (type 166) from v6!
     # Priority tiers:
-    #   Tier 1: Optional measured Zipf hot profile (top routed experts)
-    #   Tier 2: Layer 28 (MTP 5-token drafter experts) if upgrade_mtp
-    #   Tier 3: Existing GSQ-RCO type-165 (2.5 bpw) high-sensitivity experts -> promote to 3.0 bpw (cheapest +393 KB each!)
-    #   Tier 4: Boundary MoE layers (L0, L1, L2, L25, L26, L27) -> eliminates U-curve boundary KLD!
+    #   Tier 1: Layer 28 (MTP 5-token s125 drafter experts) -> +3.7 pp conv / +2.0 pp struct acceptance!
+    #   Tier 2: Existing GSQ-RCO type-165 (2.5 bpw) Hessian-sensitivity experts -> promote to 3.12 bpw (half byte cost!)
+    #   Tier 3: Basalt global Zipf popularity profile (--prof) OR JSON hot profile -> matches exact GPU-resident VRAM core!
+    #   Tier 4: Fallback boundary MoE layers (L27, L0, L26, L1, L25, L2)
     priorities = []
     seen = set()
-
-    if hot_profile_json and Path(hot_profile_json).exists():
-        prof = json.loads(Path(hot_profile_json).read_text(encoding="utf-8"))
-        for item in prof.get("ranked_experts", []):
-            key = (int(item["layer"]), int(item["expert"]))
-            if key not in seen:
-                priorities.append(("zipf_hot", key))
-                seen.add(key)
 
     if upgrade_mtp and 28 in v8_layers:
         for ex in range(N_EXPERT):
@@ -184,6 +199,20 @@ def build_zipf3_pack(
         if (gu == TYPE_K25 or d == TYPE_K25) and (ly, ex) not in seen and ly < 28:
             priorities.append(("gsq_k25", (ly, ex)))
             seen.add((ly, ex))
+
+    if basalt_prof and Path(basalt_prof).exists():
+        for key in load_basalt_prof(basalt_prof):
+            if key not in seen:
+                priorities.append(("zipf_vram_core", key))
+                seen.add(key)
+
+    if hot_profile_json and Path(hot_profile_json).exists():
+        prof = json.loads(Path(hot_profile_json).read_text(encoding="utf-8"))
+        for item in prof.get("ranked_experts", []):
+            key = (int(item["layer"]), int(item["expert"]))
+            if key not in seen:
+                priorities.append(("zipf_hot", key))
+                seen.add(key)
 
     for ly in boundary_layers:
         if ly in v8_layers:
@@ -307,6 +336,7 @@ def main():
     ap.add_argument("--v6-k3", default=r"C:\models\basalt-upstream\Mistral-5-Nano-Heretic-EXL3.basalt")
     ap.add_argument("--out", default=r"C:\models\ouroboros-32gb-work\Ouroboros-NemoChonk-95B-Zipf3-EXL3-32GB.basalt")
     ap.add_argument("--max-experts-gib", type=float, default=25.25)
+    ap.add_argument("--prof", default=None, help="Basalt binary .prof Zipf expert ranking (e.g. data/profiles/mistral5-72x512.prof)")
     ap.add_argument("--hot-profile", default=None)
     ap.add_argument("--verify-only", action="store_true")
     args = ap.parse_args()
@@ -314,7 +344,7 @@ def main():
     if args.verify_only:
         verify_basis_compatibility(args.v8_base, args.v6_k3, n_check=10)
     else:
-        build_zipf3_pack(args.v8_base, args.v6_k3, args.out, args.max_experts_gib, hot_profile_json=args.hot_profile)
+        build_zipf3_pack(args.v8_base, args.v6_k3, args.out, args.max_experts_gib, hot_profile_json=args.hot_profile, basalt_prof=args.prof)
 
 
 if __name__ == "__main__":

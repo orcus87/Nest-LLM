@@ -166,6 +166,10 @@ public:
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
+    void mx8_exl3_buf(const Mx8& m, const uint16_t* x16, int rows, float* y, int64_t ld_y,
+                      uint16_t* dq_buf, size_t dq_bytes, cudaStream_t st);
+    void gemm_xf16(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
+                  bool accumulate, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
@@ -196,10 +200,15 @@ private:
     void* blas_ws_ = nullptr;
     uint8_t* nv3_mx8_tmp_ = nullptr;                 // borrowed 40 MiB MXFP8 chunk buffer for NVFP3-DUAL prefill (0 B during decode)
     ExpertBufs eb_;
-    // the EXL3 layers' routed experts run the grouped kernel using eb_.bounds/tok/dst from moe_sort:
-    // exl3_ng_ holds the constant n_expert (512) on device and exl3_scr_ holds one slice's activation scratch
+    // the EXL3 layers' routed experts run the grouped kernel (v6 uniform) or FP16 batched dequant+cuBLAS (v8 mixed-rate)
     int32_t* exl3_ng_ = nullptr;
     void* exl3_scr_ = nullptr;
+    std::vector<const void*> staged_blobs_;
+    uint16_t* dq_ = nullptr;
+    size_t dq_bytes_ = 0;
+    uint16_t* exl3_act_ = nullptr;
+    size_t exl3_act_u16_ = 0;
+    void exl3_products(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

@@ -5,6 +5,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -137,6 +138,11 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
+    if (m.is_exl3()) {
+        if (!x) throw std::runtime_error("mistral5 exl3_dense: null activation");
+        bk::exl3_dense_gemv((int) m.K, m.exl3_n, m.exl3, x, y, (int) m.rows, rows, w.exl3_dense_scr, stream_);
+        return;
+    }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
     if (m.nvfp3) {
         nvfp3_dual_mmvq(m.nv3_base, m.nv3_hi, m.nv3_sc, m.nv3_gscale, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
@@ -185,7 +191,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     if (w.prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
-        mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+        mx8(w, b.gdp.in, xq && !b.gdp.in.is_exl3() ? nullptr : w.xa, rows, w.proj);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
     adapt(w, {{At::Q, w.proj}, {At::K, w.proj + s.q_cols()}, {At::V, w.proj + s.q_cols() + s.k_cols()}, {At::Gate, w.proj + cc}}, P, w.xa, rows,
@@ -213,9 +219,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
-                  chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
-    mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    const bool out_exl3 = b.gdp.out.is_exl3();
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s,
+                  (out_exl3 || touched(w, At::Out)) ? w.go : nullptr,
+                  out_exl3 ? nullptr : (chunk ? prompt_->input_planes() : w.xq),
+                  chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+    mx8(w, b.gdp.out, out_exl3 ? w.go : nullptr, rows, w.upd);
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
     adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
 }
@@ -232,7 +241,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+    mx8(w, s.qkv, xq && !s.qkv.is_exl3() ? nullptr : x, rows, w.proj);
     adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
@@ -262,7 +271,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
-    const bool rows_f32 = !use_q8 || touched(w, At::Out);   // an adapter's step reads the attention's rows, not their codes
+    const bool rows_f32 = !use_q8 || s.out.is_exl3() || touched(w, At::Out);   // EXL3 or adapter reads FP32 attention rows
     const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv) {
         const float* q = w.proj + (size_t) r0 * ld;
         if (rows_f32)
@@ -482,10 +491,15 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
-    else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
+    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
+        const void* warm_p = warm ? (warm->is_exl3() ? warm->exl3[0].trellis : warm->w) : nullptr;
+        const size_t warm_bytes = !warm_p ? 0
+            : (warm->is_exl3()
+                   ? (size_t) warm->K * (size_t) std::min<int64_t>(warm->rows, warm->exl3[0].n_out) *
+                         (size_t) (warm->exl3[0].type - 160) / 16
+                   : (size_t) warm->rows * (size_t) (warm->K / 128) * 132);
+        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm_p, warm_bytes);
+    } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
@@ -529,6 +543,14 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
+    if (const auto* descs = m_.exl3_descs(mw.layer)) {
+        const int pairs = rows * k;
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        bk::exl3_expert_grouped_gateless_v8_dev(
+            LT, g_.n_ff_exp, descs, ids, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+            std::min(pairs, g_.n_expert), pairs, w.lat, w.ex_scr, w.ex_rows, stream_, 0, g_.clamp);
+        return;
+    }
     bk::NativeExpertLayout L = expert_layout_for(g_);
     const bool f32 = bk::cpu::exl3_supported(L.gu_type);
     const void* acts = w.lat;
@@ -557,17 +579,19 @@ void Session::glu(Work& w, float* h, int64_t n) {
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
     const bool apart = touched(w, At::Up) || touched(w, At::Down);   // the fused call shows no hidden row
-    if (!apart && !up.paired && !up.nvfp3 && !down.nvfp3 && !up.nvfp4 && !down.nvfp4 && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
+    if (!apart && !up.paired && !up.nvfp3 && !down.nvfp3 && !up.nvfp4 && !down.nvfp4 && !up.is_exl3() && !down.is_exl3() &&
+        rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
         if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);
         else bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         return;
     }
-    mx8(w, up, xq ? nullptr : w.xf, rows, w.ffh);
+    mx8(w, up, xq && !up.is_exl3() ? nullptr : w.xf, rows, w.ffh);
     adapt(w, {{At::Up, w.ffh}}, up.rows, w.xf, rows, w.ad_z);
-    glu(w, w.ffh, (int64_t) rows * up.rows);
-    mx8(w, down, nullptr, rows, w.upd);
+    if (down.is_exl3()) relu2(w.ffh, w.ffh, (int64_t) rows * up.rows, g_.clamp, stream_);
+    else glu(w, w.ffh, (int64_t) rows * up.rows);
+    mx8(w, down, down.is_exl3() ? w.ffh : nullptr, rows, w.upd);
     adapt(w, {{At::Down, w.upd}}, down.rows, w.ffh, rows, w.ad_z);
 }
 
@@ -607,11 +631,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
         if (xq) {
-            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            step({b.ffn.read, b.ffn_norm, w.xf, up.is_exl3() ? nullptr : xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
         } else if (touched(w, At::Up) || touched(w, At::Down)) {
             step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
             adapted_mlp(w, up, down, rows);
+        } else if (up.is_exl3() || down.is_exl3()) {
+            step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+            prompt_->mlp(up, down, rows, w.upd, stream_);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
@@ -653,13 +680,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
-        StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
+        const bool attn_exl3 = b.b.kind == Kind::Gdp ? b.gdp.in.is_exl3() : b.sdsa.qkv.is_exl3();
+        StreamRead attn{b.attn.read, b.attn_norm, w.xa, attn_exl3 ? nullptr : xq};
         if (!fork && b.b.kind == Kind::Gdp) {
-            // Both projections read after the routed branch has used the prompt's own input planes.
-            // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
-            attn.out = nullptr;
-            attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
-            attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+            if (b.gdp.in.is_exl3()) {
+                attn.out_q = nullptr;
+            } else {
+                // Both projections read after the routed branch has used the prompt's own input planes.
+                // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+                attn.out = nullptr;
+                attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
+                attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+            }
         }
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
@@ -730,7 +762,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     if (head == 0) return;
     const float* x = hn + (size_t) (rows - head) * E;
-    if (!vhead) {
+    if (!vhead || !m_.vproxy()) {
         mx8(w, m_.head(), x, head, logits_);
         return;
     }

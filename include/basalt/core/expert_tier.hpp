@@ -426,6 +426,10 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
+    /// Dynamic LRU copy slots currently open beside the base arena, per layer.
+    int64_t ext_per_layer() const { return ext_per_layer_; }
+    /// Device bytes held by the shrinkable ext_ arena (immediately reclaimable before prompts / KV growth).
+    uint64_t ext_bytes() const { return ext_per_layer_ > 0 ? (uint64_t) ext_.bytes() : 0; }
     /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.
@@ -453,6 +457,11 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    const kernels::cpu::NativeFmt& fmt(int layer, int expert) const {
+        return fmt_at_.empty() || !has_per_expert(layer)
+                   ? fmt_[(size_t) layer]
+                   : fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -762,6 +771,7 @@ private:
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
+    bool plan_ext_done_ = false;            ///< true once startup plan_ext() has completed (shared_init + KV now live)
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;

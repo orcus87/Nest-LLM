@@ -7,6 +7,7 @@
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -35,13 +36,13 @@ static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
-/// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+/// MTP drafts after an anchor at most (supports up to 5-6 draft steps).
+constexpr int kMaxDrafts = 6;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card, or an NVFP3-DUAL (3.5 bpw) / NVFP4 (4.5 bpw) matrix quantized at load time.
+/// An MXFP8 matrix (type 46) [rows][K], native EXL3 (1..4 slices), or NVFP3-DUAL / NVFP4 matrix quantized at load time.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
@@ -52,6 +53,9 @@ struct Mx8 {
     const uint8_t* nv3_hi = nullptr;
     const uint8_t* nv3_sc = nullptr;
     float nv3_gscale = 1.0f;
+    int exl3_n = 0;
+    basalt::kernels::Exl3DenseSlice exl3[4] = {};
+    bool is_exl3() const { return exl3_n > 0; }
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -165,6 +169,10 @@ public:
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
+    bool has_exl3_dense() const { return has_exl3_dense_; }
+    const basalt::kernels::Exl3GatelessDesc* exl3_descs(int l) const {
+        return (size_t) l < exl3_descs_.size() ? exl3_descs_[(size_t) l] : nullptr;
+    }
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
@@ -330,6 +338,8 @@ private:
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
+    std::vector<const basalt::kernels::Exl3GatelessDesc*> exl3_descs_;   // v8 mixed-rate per-layer device descriptors
+    bool has_exl3_dense_ = false;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
     float* tier_rows_ = nullptr;

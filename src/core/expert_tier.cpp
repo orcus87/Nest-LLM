@@ -99,7 +99,10 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
     if (!core::device_memory(-1, free_b, total_b, why)) return cap;
     // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
     const uint64_t open = (uint64_t) ext_.mapped_bytes();
-    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+    // Before startup plan_ext() finishes, reserve_ holds the unallocated session/KV budget; once plan_ext_done_ is set,
+    // shared_init and KV are already live in VRAM and ext_ shrinks cleanly on any future KV growth or prompt, so avoid
+    // double-counting reserve_.
+    const uint64_t room = plan_ext_done_ ? (token_ > 0 ? (64ull << 20) : modules_) : (reserve_ + modules_);
     return std::min(cap, any_per_expert()
         ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
         : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
@@ -179,9 +182,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     auto homes_room = [&](int homes) { return reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * reserve.per_off; };
     auto main_homes_in = [&](uint64_t room) {
         int n = (int) core::policy::homes_beside(room, reserve.homes + vram_floor, one_each, reserve.per_off, n_expert_);
-        if (any_per_expert)   // (sized for the staging of every expert: a tiered home's bytes vary)
-            n = (int) std::max<int64_t>(
-                n, fit_tiered_slots(room, homes_room(0), vram_floor, n_expert_, /*allow_weighted=*/false));
+        if (any_per_expert) {
+            // Exact binary search accounting for reduced off-card staging (homes_room(mid)) as more experts move onto GPU.
+            const uint64_t kVmmHeadroom = 4ull << 20;
+            int lo = 0, hi = n_expert_;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo + 1) / 2;
+                const uint64_t need_b =
+                    tiered_base_bytes(mid, /*allow_weighted=*/false) + homes_room(mid) + vram_floor + kVmmHeadroom;
+                if (need_b <= room) lo = mid;
+                else hi = mid - 1;
+            }
+            n = std::max(n, lo);
+        }
         return n;
     };
     auto main_homes_bytes = [&](int homes) -> uint64_t {
@@ -691,7 +704,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
                 if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
-                if (el.blob_bytes && kernels::cpu::exl3_supported(gu)) f.bytes = el.blob_bytes;
+                const uint64_t eb = blob_bytes_at(l, e);
+                if (eb && kernels::cpu::exl3_supported(gu)) f.bytes = eb;
                 fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] = f;
             }
         }

@@ -885,6 +885,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     }
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    plan_ext_done_ = true;
     return true;
 }
 

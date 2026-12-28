@@ -27,6 +27,7 @@
 #include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
+#include "exl3_gateless_v8.cuh"
 
 namespace basalt::kernels {
 
@@ -370,6 +371,156 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+Exl3GatelessDesc exl3_gateless_desc(int gu_type, int d_type, int64_t n_in, int64_t n_out) {
+    if (!cpu::exl3_supported(gu_type) || !cpu::exl3_supported(d_type) || n_in <= 0 || n_out <= 0 ||
+        n_in % kHad != 0 || n_out % kHad != 0) {
+        basalt::log::error("basalt", "exl3_gateless_desc: unsupported types %d / %d at %lld x %lld",
+                           gu_type, d_type, (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    const size_t up_bytes = cpu::exl3_matrix_bytes(gu_type, n_in, n_out);
+    const size_t down_bytes = cpu::exl3_matrix_bytes(d_type, n_out, n_in);
+    Exl3GatelessDesc d{};
+    d.vec_off = (uint32_t) (up_bytes + down_bytes);
+    d.down_off = (uint32_t) up_bytes;
+    d.up_k2 = (uint16_t) cpu::exl3_k2(gu_type);
+    d.down_k2 = (uint16_t) cpu::exl3_k2(d_type);
+    return d;
+}
+
+void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3GatelessDesc* expert_descs,
+                                         const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                         const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                         const float* x, void* scratch, float* out, void* stream,
+                                         int64_t grid_groups, float relu2_cap) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (n_in <= 0 || n_out <= 0 || n_in % kHad != 0 || n_out % kHad != 0 || cap_entries > 65535 ||
+        cap_groups > 65535 || !expert_descs || !ent_expert_ids) {
+        basalt::log::error("basalt", "exl3_expert_grouped_gateless_v8_dev: bad geometry %lld x %lld, groups %lld, entries %lld",
+                           (long long) n_in, (long long) n_out, (long long) cap_groups, (long long) cap_entries);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t c = (size_t) cap_entries;
+    uint8_t* p = (uint8_t*) scratch;
+    auto split = [&](size_t rows, int n) {
+        ActRef r;
+        r.hi = (__half*) p; p += al256(rows * (size_t) n * sizeof(__half));
+        r.lo = (__half*) p; p += al256(rows * (size_t) n * sizeof(__half));
+        r.inv = (float*) p; p += al256(rows * (size_t) (n / kHad) * sizeof(float));
+        return r;
+    };
+    const ActRef xa = split(c, (int) n_in);
+    float* up = (float*) p; p += al256(c * (size_t) n_out * sizeof(float));
+    const ActRef ha = split(c, (int) n_out);
+    float* down = (float*) p;
+    const unsigned ce = (unsigned) cap_entries;
+    const unsigned gg = (unsigned) ((grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups);
+    exl3_in_gateless_v8_dev_kernel<<<dim3((unsigned) (n_in / kHad), ce), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa,
+        (int) n_in, (int) n_out, (long long) cap_entries);
+    PdlScope pdl(true);
+    {
+        int dev = 0, sms = 0;
+        (void) cudaGetDevice(&dev);
+        (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        const bool small_sm_smem = sms > 0 && sms <= 64 && n_in == 768 && (n_out % 64) == 0 && (n_out / 128) <= 64;
+        const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+                              (int) n_in, (int) n_out, 0};
+        if (small_sm_smem && gg <= 16) {
+            launch_pdl(exl3_up_warpblock_smem_kernel<4, 8>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 0, s, u);
+        } else if (small_sm_smem) {
+            static std::atomic<uint64_t> up_smem_mask{0};
+            if (dev >= 0 && dev < 64 && !(up_smem_mask.load(std::memory_order_acquire) & (1ull << dev))) {
+                (void) cudaFuncSetAttribute((const void*) exl3_up_fullband_smem_kernel<4, 4>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
+                up_smem_mask.fetch_or(1ull << dev, std::memory_order_release);
+            }
+            launch_pdl(exl3_up_fullband_smem_kernel<4, 4>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 24576, s, u);
+        } else {
+            const dim3 grid((unsigned) (n_out / 16), gg);
+            const int nb = (int) (n_in / kHad);
+            if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, u);
+            else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, u);
+            else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, u);
+            else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, u);
+        }
+    }
+    launch_pdl(exl3_mid_gateless_v8_dev_kernel, dim3((unsigned) (n_out / kHad), ce), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) up, ha,
+               (int) n_in, (int) n_out, (long long) cap_entries, relu2_cap);
+    {
+        int dev = 0, sms = 0;
+        (void) cudaGetDevice(&dev);
+        (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        const int nb = (int) (n_out / kHad);
+        const Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
+                              (int) n_out, (int) n_in, 1};
+        if (sms > 0 && sms <= 64 && nb == 32 && (n_in % 16) == 0) {
+            static std::atomic<uint64_t> dn_smem_mask{0};
+            if (dev >= 0 && dev < 64 && !(dn_smem_mask.load(std::memory_order_acquire) & (1ull << dev))) {
+                (void) cudaFuncSetAttribute((const void*) exl3_down_smem_kernel<8, 2>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
+                dn_smem_mask.fetch_or(1ull << dev, std::memory_order_release);
+            }
+            launch_pdl(exl3_down_smem_kernel<8, 2>, dim3((unsigned) (n_in / 16), gg), dim3(32 * 8), 32768, s, d);
+        } else {
+            const dim3 grid((unsigned) (n_in / 16), gg);
+            if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
+            else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
+            else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
+            else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+        }
+    }
+    launch_pdl(exl3_out_gateless_v8_dev_kernel, dim3((unsigned) (n_in / kHad), ce), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) down, out,
+               (int) n_in, (int) n_out);
+    check("exl3_expert_grouped_gateless_v8_dev");
+}
+
+void exl3_dequant_mat_f16_multi(int type, int64_t n_in, int64_t n_out, size_t mat_off, size_t suh_off,
+                                size_t svh_off, const void* const* blobs, uint16_t* const* dst, int n, void* stream) {
+    if (n <= 0) return;
+    if (!cpu::exl3_supported(type) || n_in <= 0 || n_out <= 0 || n_in % kHad != 0 || n_out % kHad != 0) {
+        basalt::log::error("basalt", "exl3_dequant_mat_f16_multi: unsupported type %d or geometry %lld x %lld", type,
+                           (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    for (int base = 0; base < n; base += kDqBatch) {
+        const int nb = std::min(kDqBatch, n - base);
+        DqArgs a{};
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* b = (const uint8_t*) blobs[base + i];
+            DqMat& M = a.m[i];
+            M.w = (const uint32_t*) (b + mat_off);
+            M.suh = (const __half*) (b + suh_off);
+            M.svh = (const __half*) (b + svh_off);
+            M.dst = dst[base + i];
+            M.n_in = (int) n_in; M.n_out = (int) n_out; M.row_mul = 1; M.row_add = 0;
+        }
+        dequant_matrices(type, a, nb, (cudaStream_t) stream);
+    }
+}
+
+void exl3_dequant_slice_f16(int type, int64_t n_in, int64_t n_out, const void* trellis, const void* suh, const void* svh,
+                            uint16_t* dst, void* stream) {
+    if (n_out <= 0) return;
+    if (!cpu::exl3_supported(type) || n_in <= 0 || n_in % kHad != 0 || n_out % kHad != 0) {
+        basalt::log::error("basalt", "exl3_dequant_slice_f16: unsupported type %d or geometry %lld x %lld", type,
+                           (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    DqArgs a{};
+    DqMat& M = a.m[0];
+    M.w = (const uint32_t*) trellis;
+    M.suh = (const __half*) suh;
+    M.svh = (const __half*) svh;
+    M.dst = dst;
+    M.n_in = (int) n_in; M.n_out = (int) n_out; M.row_mul = 1; M.row_add = 0;
+    dequant_matrices(type, a, 1, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels

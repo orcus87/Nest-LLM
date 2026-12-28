@@ -43,6 +43,12 @@ inline size_t exl3_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept 
 }
 /// Bytes of an expert blob's six fp16 vectors.
 inline size_t exl3_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return (size_t) (6 * (n_embd + n_ff)); }
+/// Gateless two-matrix EXL3 blob sizes: [up | down | suh_u svh_u suh_d svh_d].
+inline size_t exl3_gateless_vec_bytes(int64_t n_in, int64_t n_out) noexcept { return (size_t) (4 * (n_in + n_out)); }
+inline size_t exl3_gateless_blob_bytes(int gu_type, int d_type, int64_t n_in, int64_t n_out) noexcept {
+    return exl3_matrix_bytes(gu_type, n_in, n_out) + exl3_matrix_bytes(d_type, n_out, n_in) +
+           exl3_gateless_vec_bytes(n_in, n_out);
+}
 
 enum class Exl3Isa : int { scalar = 0, avx2 = 1, avx512 = 2, neon = 3 };
 Exl3Isa exl3_isa();
