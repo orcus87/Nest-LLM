@@ -1,9 +1,15 @@
-# Nest-LLM
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/nest-logo-dark.png">
+    <img src="assets/nest-logo-light.png" alt="Nest-LLM" width="320">
+  </picture>
+</p>
 
-**Ouroboros's customized NVIDIA Blackwell (`sm_120`) local LLM inference engine and hardware-matched 16 GB GPU recipe hub.**
+<p align="center">
+  <strong>Ouroboros's customized NVIDIA Blackwell (<code>sm_120</code>) local LLM inference engine &amp; hardware-matched 16 GB GPU recipe hub.</strong>
+</p>
 
-> **Built on upstream [Basalt](https://github.com/jesdga95/basalt)** (`v0.11.0+`, MIT License, Copyright © 2026 Jesús Gulfo).
-> **Why Nest-LLM exists:** We maintain custom Blackwell CUDA kernels, load-time quantizers (**NVFP-Dual** & **NVFP4 4.5 bpw** dense trunk), gateless EXL3 MoE extensions, and verified 16 GB consumer-GPU recipes on top of Basalt. Splitting into **Nest-LLM** keeps our engine modifications clearly separated from upstream Basalt and puts every supported model + hardware recipe into one clean branch flowchart.
+> **Built on upstream [Basalt](https://github.com/jesdga95/basalt)** (`v0.11.0+`, MIT License, Copyright © 2026 Jesús Gulfo) with **`+7,269` lines of custom Blackwell CUDA/C++ engine code across 65 files** (load-time **NVFP-Dual** & **NVFP4 `4.5 bpw`** int8 Tensor Core quantizers, gateless `relu²` EXL3 extensions, SMEM candidate-selector caching, wave-exact STQ prefill, and upcoming native looped-layer & looped DFlash-2 execution). Splitting into **Nest-LLM** keeps our engine modifications clearly distinct from upstream Basalt and puts every supported model + hardware recipe into one clean branch flowchart.
 
 ---
 
