@@ -200,6 +200,8 @@ class ServiceCore:
     _effort_probe = None                                # (template, dialect, effort) -> (effort_tiers()'s answer, native rejects)
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
+    api_base_url = "http://127.0.0.1:8080"              # local API base URL for Nest-LLM runtime self-awareness
+    control_base_url = None                             # web/control base URL when --web-port is split from --port
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as

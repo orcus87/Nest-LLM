@@ -40,9 +40,18 @@ jobs:
           for path in list(pathlib.Path("recipe").rglob("*.py")) if pathlib.Path("recipe").exists() else []:
               py_compile.compile(str(path), doraise=True)
               checked += 1
-          for path in [pathlib.Path("tools/build_ouroboros_32gb_zipf.py")]:
+          for path in [
+              pathlib.Path("tools/build_ouroboros_32gb_zipf.py"),
+              pathlib.Path("serve/self_aware.py"),
+              pathlib.Path("serve/service_prompt.py"),
+              pathlib.Path("serve/service_core.py"),
+              pathlib.Path("serve/server.py"),
+              pathlib.Path("tests/program/self_aware_prompt_test.py"),
+          ]:
               if path.exists():
                   py_compile.compile(str(path), doraise=True)
                   checked += 1
           print(f"Compiled {checked} Python scripts cleanly.")
           PY
+      - name: Run Nest-LLM self-awareness unit tests
+        run: python3 tests/program/self_aware_prompt_test.py -v

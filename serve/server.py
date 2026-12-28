@@ -806,7 +806,11 @@ def main() -> int:
                         print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
                 s.totals_path = tp
                 s.load_totals(pricing_cli)
+            local_api_host = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else here
+            local_ctrl_host = "127.0.0.1" if page_host in ("0.0.0.0", "", "::") else url_host(page_host)
             for replica in replicas:
+                replica.api_base_url = f"http://{local_api_host}:{a.port}"
+                replica.control_base_url = f"http://{local_ctrl_host}:{page_port}"
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
                 replica.on_loaded = announcer(replica, m)

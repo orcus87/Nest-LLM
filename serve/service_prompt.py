@@ -18,37 +18,17 @@ from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlin
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
+from serve.self_aware import build_local_system_prompt
+
+
 # what an earlier picture or video that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
 OMITTED_VIDEO = "[video omitted: it could not be read]"
 
-_LOCAL_PROMPT_CACHE: tuple[str, int, int, str] | None = None
-
 
 def _load_local_system_prompt(svc) -> str:
-    """Optional server-side local runtime notice via BASALT_SYSTEM_PROMPT_FILE (hot-reloaded) or BASALT_SYSTEM_PROMPT."""
-    global _LOCAL_PROMPT_CACHE
-    text = ""
-    path = (os.environ.get("BASALT_SYSTEM_PROMPT_FILE") or "").strip()
-    if path:
-        try:
-            st = os.stat(path)
-            if _LOCAL_PROMPT_CACHE and _LOCAL_PROMPT_CACHE[:3] == (path, st.st_mtime_ns, st.st_size):
-                text = _LOCAL_PROMPT_CACHE[3]
-            else:
-                text = Path(path).read_text(encoding="utf-8", errors="replace").strip()
-                _LOCAL_PROMPT_CACHE = (path, st.st_mtime_ns, st.st_size, text)
-        except OSError:
-            text = ""
-    if not text:
-        text = (os.environ.get("BASALT_SYSTEM_PROMPT") or "").strip()
-    if not text:
-        return ""
-    model = (getattr(svc, "model", None) or getattr(svc, "name", None) or getattr(getattr(svc, "engine", None), "model_name", None) or "local-basalt")
-    try:
-        return text.replace("{model}", str(model)).replace("{pid}", str(os.getpid()))
-    except Exception:
-        return text
+    """Static Nest-LLM runtime self-awareness block + optional NEST_SYSTEM_PROMPT* / BASALT_SYSTEM_PROMPT* override."""
+    return build_local_system_prompt(svc)
 
 
 def _inject_local_system_prompt(messages, svc):

@@ -99,7 +99,7 @@ Then switch to (or copy the config from) your chosen recipe branch above and run
 | **Gateless `relu²` EXL3 (`v6` & `v8`) + `EXL3_K8/10/12` Dense Trunk** | Mistral-5-Nano 95B (`type 166` + mixed-width `v8`) | Single binary runs uniform `v6` (`3,783 tok/s` pp16k) AND mixed-width `v8` + `EXL3_K8/10/12` dense + 5-draft MTP + 15-thread AVX-512 parallel CPU EXL3 (`90.5 GB/s`) |
 | **32 GB ZERO-SSD GPU-Homed Engine Fix (`NEST_MISTRAL5_HOME_CHUNK`)** | Mistral-5-Nano 95B `Zipf3-EXL3 v2` (32 GB RAM PCs) | Fixes 4 upstream GPU-homed starvation bugs (`main_homes_in`, `home_chunk=2048`, `beside_homes` shrink, `fit_ext_slots` regrow): cuts RAM **`-2.12 GiB` (`file=0.0%`)**, lifts GPU slots `89→148`, **`117→214 conv / 134→662 struct / 2,357→3,386 pp16k`** |
 | **`Zipf3-EXL3 v2` VRAM-Aligned Mixed-Width Builder** | Mistral-5-Nano 95B 32 GB RAM Edition | [`tools/build_ouroboros_32gb_zipf.py`](tools/build_ouroboros_32gb_zipf.py) splices `3,838–7,483` full `3.12 bpw` experts (`100%` MTP + GSQ-RCO + `mistral5-72x512.prof` VRAM-hot Zipf head) into `v8` GSQ-RCO (`Asst KLD 0.0466–0.0642`, P3/P4 `10/10`) |
-| **Universal Local System Prompt Guard** | OpenAI & Anthropic API server (`serve/`) | Prevents external client wrappers from leaking broken tool schemas / wrong model identity into local reasoning models |
+| **Built-In Runtime Self-Awareness Prompt (`serve/self_aware.py`)** | OpenAI & Anthropic API server (`serve/`) | Automatically gives every locally served model a compact, KV-cache-safe identity & hardware brief (served model/pack, OS, GPU + VRAM, host RAM, context/modalities) plus exact HTTP GPU yield/auto-reload controls (`/v1/unload`, `/v1/load`, `/v1/vram`, Linux `/sleep`/`/wake`). On by default; disable for strict evals with `NEST_SELF_AWARE=0` |
 
 ---
 
