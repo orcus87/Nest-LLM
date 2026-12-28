@@ -1,0 +1,48 @@
+name: nest-check
+
+on:
+  push:
+    branches: [main, "recipe/**", "tests/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate JSON configs and benchmark artifacts
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          checked = 0
+          for root in ("recipe", "docs/bench", "evidence"):
+              p = pathlib.Path(root)
+              if not p.exists():
+                  continue
+              for f in sorted(p.rglob("*.json")):
+                  json.loads(f.read_text(encoding="utf-8"))
+                  checked += 1
+          print(f"Validated {checked} JSON files cleanly.")
+          PY
+      - name: Check Python syntax for Nest-LLM scripts
+        run: |
+          python3 - <<'PY'
+          import pathlib, py_compile
+          checked = 0
+          for path in list(pathlib.Path("recipe").rglob("*.py")) if pathlib.Path("recipe").exists() else []:
+              py_compile.compile(str(path), doraise=True)
+              checked += 1
+          for path in [pathlib.Path("tools/build_ouroboros_32gb_zipf.py")]:
+              if path.exists():
+                  py_compile.compile(str(path), doraise=True)
+                  checked += 1
+          print(f"Compiled {checked} Python scripts cleanly.")
+          PY
